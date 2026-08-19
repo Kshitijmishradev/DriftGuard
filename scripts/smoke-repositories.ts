@@ -10,7 +10,9 @@ import { pgPool } from "../src/db/postgres.js";
 import { upsertInstallation } from "../src/repositories/installations.js";
 import { upsertRepo } from "../src/repositories/repos.js";
 import { upsertEndpoint, markMissingEndpointsDeprecated, listEndpointsForRepo } from "../src/repositories/endpoints.js";
-import { upsertDocPage, listDocPagesForRepo } from "../src/repositories/docPages.js";
+import { upsertDocPage, listDocPagesForRepo, markDocPageVerified } from "../src/repositories/docPages.js";
+import { createDriftEvent, hasOpenDriftEvent, listDriftEventsForRepo } from "../src/repositories/driftEvents.js";
+import { DRIFT_SUMMARY_PREFIXES } from "../src/services/docMatching.js";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`ASSERTION FAILED: ${message}`);
@@ -31,7 +33,7 @@ async function main() {
     installationId: installation.id,
     githubRepoId: 800_000_000 + suffix,
     owner: "smoke-test-org",
-    name: "smoke-test-repo",
+    name: `smoke-test-repo-${suffix}`, // (owner, name) is UNIQUE — must vary per run, not just the numeric ids
     defaultBranch: "main",
   });
   console.log(`[smoke] repo upserted: ${repo.id}`);
@@ -107,6 +109,37 @@ async function main() {
   const docPages = await listDocPagesForRepo(repo.id);
   assert(docPages.length === 1, `expected 1 doc page row (upserted, not duplicated), got ${docPages.length}`);
   console.log(`[smoke] doc page change-detection: ✓`);
+
+  // --- drift events: create one, verify dedup logic, verify doc-page verification stamp ---
+  const activeEndpoint = endpoints[0]; // the surviving GET /v1/users from the deprecation test above
+
+  const beforeCreate = await hasOpenDriftEvent(activeEndpoint.id, DRIFT_SUMMARY_PREFIXES.undocumented);
+  assert(beforeCreate === false, "should have no open drift event before one is created");
+
+  await createDriftEvent({
+    repoId: repo.id,
+    endpointId: activeEndpoint.id,
+    docPageId: null,
+    severity: "breaking",
+    summary: `${DRIFT_SUMMARY_PREFIXES.undocumented} GET /v1/users has no matching documentation page.`,
+    commitSha: "sha-3",
+  });
+
+  const afterCreate = await hasOpenDriftEvent(activeEndpoint.id, DRIFT_SUMMARY_PREFIXES.undocumented);
+  assert(afterCreate === true, "should find the open drift event just created");
+  console.log(`[smoke] drift event dedup check: ✓`);
+
+  const events = await listDriftEventsForRepo(repo.id);
+  assert(events.length === 1, `expected 1 drift event, got ${events.length}`);
+  assert(events[0].status === "open", "new drift events should default to status=open");
+  console.log(`[smoke] drift event creation: ✓`);
+
+  const docPage = docPages[0];
+  assert(docPage.last_verified_at == null, "doc page should start unverified");
+  await markDocPageVerified(docPage.id);
+  const [verifiedDocPage] = await listDocPagesForRepo(repo.id);
+  assert(verifiedDocPage.last_verified_at != null, "markDocPageVerified should stamp last_verified_at");
+  console.log(`[smoke] doc page verification stamp: ✓`);
 
   console.log("\n[smoke] ALL CHECKS PASSED");
   await pgPool.end();
