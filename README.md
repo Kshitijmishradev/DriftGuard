@@ -91,6 +91,24 @@ curl localhost:4000/health
    `pull_request` — those are the four events Phase 1 handles (see
    `src/config/github.ts` for the exact wiring).
 
+## Choosing an LLM provider (needed from Phase 2 onward)
+
+Set `LLM_PROVIDER` in `.env` to either:
+
+- `anthropic` — real Claude API calls, tiny per-call cost (prompts are
+  capped at ~8K characters). Good for spot-checking a handful of
+  endpoints. Needs `ANTHROPIC_API_KEY`.
+- `ollama` — fully local and free. Install from <https://ollama.com>,
+  run `ollama pull llama3.1` once, then `ollama serve` (or the desktop
+  app) needs to be running before the worker starts. Good for
+  bulk/repeated runs — e.g. the Phase 6 case study, which checks every
+  endpoint across a repo's whole history — without touching API credits.
+
+Either way, if the provider isn't configured/reachable, the worker
+doesn't crash — it logs a warning and skips just the semantic layer.
+The structural check (undocumented endpoints) always runs regardless,
+with no LLM dependency at all.
+
 ## Phase 1: ingestion pipeline
 
 What happens when GitHub sends a webhook:
@@ -126,11 +144,45 @@ exercises the actual HMAC sign/verify path `@octokit/webhooks` uses,
 independent of the GitHub App wiring, so the webhook route's contract is
 covered without needing a live GitHub App or database.
 
+## Phase 2: drift detection worker
+
+Runs as a separate process from the API (`npm run worker:dev`), listening
+on the `drift-check` BullMQ queue that Phase 1's ingestion pipeline
+enqueues into after every scan. Two layers, cheapest first:
+
+1. **Structural** (`services/driftDetection.ts`, always runs, free): for
+   every active endpoint, `services/docMatching.ts`'s
+   `findReferencingDocPages` checks whether *any* doc page even mentions
+   it — using a boundary-aware regex (not naive substring matching; see
+   the test suite for why that distinction matters) so `/v1/users` and
+   `/v1/users/{id}` aren't confused for each other. Zero matches →
+   `breaking`-severity drift event, no LLM involved.
+2. **Semantic** (only for endpoints that *are* documented, and only when
+   something changed since the doc was last verified —
+   `needsSemanticCheck`): sends the endpoint's exact spec fragment
+   (pulled back out of the Mongo snapshot from Phase 1) plus the doc's
+   content to `services/llm/checkSemanticDrift()`, which dispatches to
+   either the Anthropic API or a local Ollama daemon depending on
+   `LLM_PROVIDER` — see `.env.example`. A clean verdict stamps the doc
+   page as verified; a stale one creates a drift event with the model's
+   suggested fix.
+
+Both layers dedupe against already-open drift events
+(`hasOpenDriftEvent`) so re-scanning an unresolved issue on every
+subsequent commit doesn't spam duplicate rows.
+
+**Verified, not just typechecked:** `scripts/smoke-repositories.ts` now
+also covers `drift_events` — creating one, the open-event dedup check,
+and the doc-page verification stamp — against real Postgres.
+`docMatching.test.ts` and `llm/*.test.ts` cover the pure decision logic
+(boundary-aware matching, freshness checks, response parsing for both
+providers) without needing a live LLM or database at all.
+
 ## Project status
 
 - [x] Phase 0 — scaffold (Express+TS, Postgres+Mongo, Redis/BullMQ, CI)
 - [x] Phase 1 — GitHub App ingestion (webhooks → OpenAPI + doc scan → Postgres/Mongo)
-- [ ] Phase 2 — drift detection worker (structural + LLM semantic diff)
+- [x] Phase 2 — drift detection worker (structural + LLM semantic diff, Anthropic or Ollama)
 - [ ] Phase 3 — MCP server (tools + RAG search over docs)
 - [ ] Phase 4 — REST API + auth
 - [ ] Phase 5 — GitHub PR bot
