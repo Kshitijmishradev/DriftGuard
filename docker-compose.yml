@@ -1,0 +1,35 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: driftguard-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: driftguard
+      POSTGRES_PASSWORD: driftguard
+      POSTGRES_DB: driftguard
+    ports:
+      - "5432:5432"
+    volumes:
+      - driftguard-pg-data:/var/lib/postgresql/data
+
+  mongo:
+    image: mongo:7
+    container_name: driftguard-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - driftguard-mongo-data:/data/db
+
+  redis:
+    image: redis:7-alpine
+    container_name: driftguard-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+volumes:
+  driftguard-pg-data:
+  driftguard-mongo-data:
