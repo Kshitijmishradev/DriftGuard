@@ -1,0 +1,59 @@
+import { describe, expect, it } from "vitest";
+import { findReferencingDocPages, needsSemanticCheck } from "./docMatching.js";
+
+describe("findReferencingDocPages", () => {
+  const docs = [
+    { id: "1", repo_id: "r", file_path: "docs/users.mdx", content_hash: "h", mongo_snapshot_id: "m", content: "## Users API\nGET /v1/users returns a list." },
+    { id: "2", repo_id: "r", file_path: "docs/billing.mdx", content_hash: "h", mongo_snapshot_id: "m", content: "## Billing\nUnrelated content about invoices." },
+    { id: "3", repo_id: "r", file_path: "docs/users-by-id.mdx", content_hash: "h", mongo_snapshot_id: "m", content: "Fetch a single user: GET /v1/users/:id" },
+  ];
+
+  it("finds an exact path match", () => {
+    const matches = findReferencingDocPages({ path: "/v1/users" }, docs);
+    expect(matches.map((d) => d.file_path)).toEqual(["docs/users.mdx"]);
+  });
+
+  it("matches path-param endpoints against docs using a different placeholder style", () => {
+    const matches = findReferencingDocPages({ path: "/v1/users/{id}" }, docs);
+    expect(matches.map((d) => d.file_path)).toEqual(["docs/users-by-id.mdx"]);
+  });
+
+  it("does NOT match a prefix path against a doc that only describes a more specific sub-path", () => {
+    // "/v1/users" is a literal substring of "/v1/users/:id" — a naive
+    // includes() check would wrongly attribute that doc to the
+    // collection endpoint too. It shouldn't.
+    const matches = findReferencingDocPages({ path: "/v1/users" }, docs);
+    expect(matches.map((d) => d.file_path)).not.toContain("docs/users-by-id.mdx");
+  });
+
+  it("returns nothing when no doc page mentions the path at all", () => {
+    const matches = findReferencingDocPages({ path: "/v1/webhooks" }, docs);
+    expect(matches).toEqual([]);
+  });
+});
+
+describe("needsSemanticCheck", () => {
+  it("returns true when the doc page has never been verified", () => {
+    const endpoint = { updated_at: "2026-01-01T00:00:00Z" };
+    const doc = { last_verified_at: null, updated_at: "2025-01-01T00:00:00Z" };
+    expect(needsSemanticCheck(endpoint, doc)).toBe(true);
+  });
+
+  it("returns true when the endpoint changed after the doc was last verified", () => {
+    const endpoint = { updated_at: "2026-06-01T00:00:00Z" };
+    const doc = { last_verified_at: "2026-01-01T00:00:00Z", updated_at: "2025-01-01T00:00:00Z" };
+    expect(needsSemanticCheck(endpoint, doc)).toBe(true);
+  });
+
+  it("returns true when the doc changed after it was last verified", () => {
+    const endpoint = { updated_at: "2025-01-01T00:00:00Z" };
+    const doc = { last_verified_at: "2026-01-01T00:00:00Z", updated_at: "2026-06-01T00:00:00Z" };
+    expect(needsSemanticCheck(endpoint, doc)).toBe(true);
+  });
+
+  it("returns false when nothing changed since the doc was last verified", () => {
+    const endpoint = { updated_at: "2025-01-01T00:00:00Z" };
+    const doc = { last_verified_at: "2026-01-01T00:00:00Z", updated_at: "2025-06-01T00:00:00Z" };
+    expect(needsSemanticCheck(endpoint, doc)).toBe(false);
+  });
+});
