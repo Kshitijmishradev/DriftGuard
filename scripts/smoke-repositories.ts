@@ -1,0 +1,118 @@
+/**
+ * Exercises the Postgres repository layer against a real database —
+ * catches SQL/column-name mistakes that typecheck + unit tests can't,
+ * without needing a real GitHub webhook or Mongo running.
+ *
+ * Usage: npm run smoke:db   (requires DATABASE_URL to point at a real,
+ * migrated Postgres — e.g. the local docker-compose instance)
+ */
+import { pgPool } from "../src/db/postgres.js";
+import { upsertInstallation } from "../src/repositories/installations.js";
+import { upsertRepo } from "../src/repositories/repos.js";
+import { upsertEndpoint, markMissingEndpointsDeprecated, listEndpointsForRepo } from "../src/repositories/endpoints.js";
+import { upsertDocPage, listDocPagesForRepo } from "../src/repositories/docPages.js";
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(`ASSERTION FAILED: ${message}`);
+}
+
+async function main() {
+  const suffix = Date.now() % 1_000_000; // keep re-runs from colliding on unique constraints
+  console.log(`[smoke] using fixture suffix ${suffix}`);
+
+  const installation = await upsertInstallation({
+    githubInstallationId: 900_000_000 + suffix,
+    accountLogin: "smoke-test-org",
+    accountType: "Organization",
+  });
+  console.log(`[smoke] installation upserted: ${installation.id}`);
+
+  const repo = await upsertRepo({
+    installationId: installation.id,
+    githubRepoId: 800_000_000 + suffix,
+    owner: "smoke-test-org",
+    name: "smoke-test-repo",
+    defaultBranch: "main",
+  });
+  console.log(`[smoke] repo upserted: ${repo.id}`);
+
+  // --- endpoints: insert two, then simulate a re-scan where one disappears ---
+  await upsertEndpoint({
+    repoId: repo.id,
+    method: "get",
+    path: "/v1/users",
+    specHash: "hash-a",
+    mongoSnapshotId: "fake-mongo-id-1",
+    commitSha: "sha-1",
+  });
+  await upsertEndpoint({
+    repoId: repo.id,
+    method: "post",
+    path: "/v1/users",
+    specHash: "hash-b",
+    mongoSnapshotId: "fake-mongo-id-1",
+    commitSha: "sha-1",
+  });
+
+  let endpoints = await listEndpointsForRepo(repo.id);
+  assert(endpoints.length === 2, `expected 2 endpoints, got ${endpoints.length}`);
+  console.log(`[smoke] endpoints after first scan: ${endpoints.length} ✓`);
+
+  // Second "scan" only sees GET /v1/users at a new commit — POST should
+  // get flagged deprecated instead of silently vanishing.
+  await upsertEndpoint({
+    repoId: repo.id,
+    method: "get",
+    path: "/v1/users",
+    specHash: "hash-a",
+    mongoSnapshotId: "fake-mongo-id-2",
+    commitSha: "sha-2",
+  });
+  const deprecatedCount = await markMissingEndpointsDeprecated(repo.id, "sha-2");
+  assert(deprecatedCount === 1, `expected 1 endpoint marked deprecated, got ${deprecatedCount}`);
+  console.log(`[smoke] deprecated-on-disappearance logic: ${deprecatedCount} ✓`);
+
+  endpoints = await listEndpointsForRepo(repo.id);
+  assert(endpoints.length === 1, `expected 1 active endpoint after deprecation, got ${endpoints.length}`);
+  console.log(`[smoke] active endpoints after deprecation: ${endpoints.length} ✓`);
+
+  // --- doc pages: verify the "changed" return value actually reflects content changes ---
+  const firstWrite = await upsertDocPage({
+    repoId: repo.id,
+    filePath: "docs/users.mdx",
+    contentHash: "content-hash-1",
+    mongoSnapshotId: "fake-mongo-id-3",
+    commitSha: "sha-1",
+  });
+  assert(firstWrite === true, "first write of a doc page should report changed=true");
+
+  const sameContentWrite = await upsertDocPage({
+    repoId: repo.id,
+    filePath: "docs/users.mdx",
+    contentHash: "content-hash-1", // identical hash
+    mongoSnapshotId: "fake-mongo-id-3",
+    commitSha: "sha-2",
+  });
+  assert(sameContentWrite === false, "re-writing identical content should report changed=false");
+
+  const changedContentWrite = await upsertDocPage({
+    repoId: repo.id,
+    filePath: "docs/users.mdx",
+    contentHash: "content-hash-2",
+    mongoSnapshotId: "fake-mongo-id-4",
+    commitSha: "sha-3",
+  });
+  assert(changedContentWrite === true, "writing new content should report changed=true");
+
+  const docPages = await listDocPagesForRepo(repo.id);
+  assert(docPages.length === 1, `expected 1 doc page row (upserted, not duplicated), got ${docPages.length}`);
+  console.log(`[smoke] doc page change-detection: ✓`);
+
+  console.log("\n[smoke] ALL CHECKS PASSED");
+  await pgPool.end();
+}
+
+main().catch((err) => {
+  console.error("[smoke] FAILED:", err);
+  process.exitCode = 1;
+});
