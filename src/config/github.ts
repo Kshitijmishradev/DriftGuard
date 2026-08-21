@@ -53,9 +53,12 @@ export function getGithubApp(): App {
   instance.webhooks.on("installation_repositories", ({ payload }) =>
     handleInstallationRepositoriesChanged(payload)
   );
-  instance.webhooks.on("push", ({ payload }) => handlePush(payload));
-  instance.webhooks.on(["pull_request.opened", "pull_request.synchronize"], ({ payload }) =>
-    handlePullRequest(payload)
+  // `id` is the X-GitHub-Delivery header — threaded through to the scan
+  // job so a slow or failed scan can be traced back to the delivery that
+  // caused it, which is otherwise impossible once the work is async.
+  instance.webhooks.on("push", ({ payload, id }) => handlePush(payload, id));
+  instance.webhooks.on(["pull_request.opened", "pull_request.synchronize"], ({ payload, id }) =>
+    handlePullRequest(payload, id)
   );
   instance.webhooks.onError((error) => {
     console.error("[github webhook] handler error:", error);
