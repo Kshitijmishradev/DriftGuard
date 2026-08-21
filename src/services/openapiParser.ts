@@ -19,6 +19,21 @@ export interface ParsedEndpoint {
  * hashing the raw operation fragment is enough to notice "this changed"
  * even without fully dereferencing shared schemas.
  */
+/**
+ * Pulls one endpoint's spec fragment out of an already-parsed OpenAPI
+ * document. Kept here rather than inline so the Mongo-backed reader
+ * (services/snapshots.ts) and the in-memory preview path used for PR
+ * scans agree on what "this endpoint's spec" means.
+ */
+export function extractEndpointFragment(
+  spec: unknown,
+  method: string,
+  path: string
+): unknown | null {
+  const paths = (spec as { paths?: Record<string, Record<string, unknown>> } | null)?.paths;
+  return paths?.[path]?.[method.toLowerCase()] ?? null;
+}
+
 export function parseOpenApiSpec(raw: string): ParsedEndpoint[] {
   const doc = yaml.load(raw);
 
