@@ -14,10 +14,11 @@ vi.mock("../repositories/repos.js", () => ({
 vi.mock("../repositories/endpoints.js", () => ({ listEndpointsForRepo: vi.fn() }));
 vi.mock("../repositories/docPages.js", () => ({ listDocPagesForRepo: vi.fn() }));
 
-const listDriftEventsForRepo = vi.fn();
+const listDriftEventsPage = vi.fn();
 const updateDriftEventStatusForUser = vi.fn();
 vi.mock("../repositories/driftEvents.js", () => ({
-  listDriftEventsForRepo: (...args: unknown[]) => listDriftEventsForRepo(...args),
+  listDriftEventsForRepo: vi.fn(),
+  listDriftEventsPage: (...args: unknown[]) => listDriftEventsPage(...args),
   updateDriftEventStatusForUser: (...args: unknown[]) => updateDriftEventStatusForUser(...args),
 }));
 
@@ -30,7 +31,8 @@ const EVENT_ID = "33333333-3333-4333-a333-333333333333";
 describe("GET /api/drift-events", () => {
   beforeEach(() => {
     findRepoByIdForUser.mockReset();
-    listDriftEventsForRepo.mockReset();
+    listDriftEventsPage.mockReset();
+    listDriftEventsPage.mockResolvedValue({ items: [], nextCursor: null });
   });
 
   it("400s without a repoId query param", async () => {
@@ -41,7 +43,6 @@ describe("GET /api/drift-events", () => {
 
   it("scopes the repo ownership check to the authenticated user", async () => {
     findRepoByIdForUser.mockResolvedValue({ id: REPO_ID });
-    listDriftEventsForRepo.mockResolvedValue([]);
     await request(buildApp()).get(`/api/drift-events?repoId=${REPO_ID}`).set("Authorization", AUTH_HEADER);
     expect(findRepoByIdForUser).toHaveBeenCalledWith("user-1", REPO_ID);
   });
@@ -57,7 +58,10 @@ describe("GET /api/drift-events", () => {
 
   it("lists drift events for a known repo, optionally filtered by status", async () => {
     findRepoByIdForUser.mockResolvedValue({ id: REPO_ID });
-    listDriftEventsForRepo.mockResolvedValue([{ id: EVENT_ID, status: "open" }]);
+    listDriftEventsPage.mockResolvedValue({
+      items: [{ id: EVENT_ID, status: "open" }],
+      nextCursor: null,
+    });
 
     const res = await request(buildApp())
       .get(`/api/drift-events?repoId=${REPO_ID}&status=open`)
@@ -65,7 +69,54 @@ describe("GET /api/drift-events", () => {
 
     expect(res.status).toBe(200);
     expect(res.body.driftEvents).toHaveLength(1);
-    expect(listDriftEventsForRepo).toHaveBeenCalledWith(REPO_ID, "open");
+    expect(res.body.nextCursor).toBeNull();
+    expect(listDriftEventsPage).toHaveBeenCalledWith({
+      repoId: REPO_ID,
+      status: "open",
+      limit: 50,
+      cursor: null,
+    });
+  });
+
+  it("applies a default page size and clamps an oversized one", async () => {
+    findRepoByIdForUser.mockResolvedValue({ id: REPO_ID });
+
+    await request(buildApp()).get(`/api/drift-events?repoId=${REPO_ID}`).set("Authorization", AUTH_HEADER);
+    expect(listDriftEventsPage.mock.calls[0][0].limit).toBe(50);
+
+    await request(buildApp())
+      .get(`/api/drift-events?repoId=${REPO_ID}&limit=9999`)
+      .set("Authorization", AUTH_HEADER);
+    // An unbounded page size is the thing pagination exists to prevent,
+    // so a caller asking for one gets the ceiling, not their number.
+    expect(listDriftEventsPage.mock.calls[1][0].limit).toBe(200);
+  });
+
+  it("passes a decoded cursor through and hands the next one back", async () => {
+    findRepoByIdForUser.mockResolvedValue({ id: REPO_ID });
+    listDriftEventsPage.mockResolvedValue({ items: [], nextCursor: "next-page-cursor" });
+
+    const cursor = Buffer.from("2026-08-21T00:00:00.000Z|" + EVENT_ID, "utf8").toString("base64url");
+    const res = await request(buildApp())
+      .get(`/api/drift-events?repoId=${REPO_ID}&cursor=${cursor}`)
+      .set("Authorization", AUTH_HEADER);
+
+    expect(listDriftEventsPage.mock.calls[0][0].cursor).toEqual({
+      createdAt: "2026-08-21T00:00:00.000Z",
+      id: EVENT_ID,
+    });
+    expect(res.body.nextCursor).toBe("next-page-cursor");
+  });
+
+  it("treats a corrupt cursor as no cursor rather than failing the request", async () => {
+    findRepoByIdForUser.mockResolvedValue({ id: REPO_ID });
+
+    const res = await request(buildApp())
+      .get(`/api/drift-events?repoId=${REPO_ID}&cursor=!!!not-base64!!!`)
+      .set("Authorization", AUTH_HEADER);
+
+    expect(res.status).toBe(200);
+    expect(listDriftEventsPage.mock.calls[0][0].cursor).toBeNull();
   });
 });
 

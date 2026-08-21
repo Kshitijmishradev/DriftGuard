@@ -1,5 +1,6 @@
 import { ObjectId } from "mongodb";
 import { getMongo, type DocSnapshot, type OpenApiSnapshot } from "../db/mongo.js";
+import { extractEndpointFragment } from "./openapiParser.js";
 
 /** Stores a raw doc-page content snapshot for this commit; returns its Mongo _id as a string. */
 export async function storeDocSnapshot(snapshot: Omit<DocSnapshot, "createdAt">): Promise<string> {
@@ -37,6 +38,5 @@ export async function getOpenApiEndpointFragment(
     .collection<OpenApiSnapshot>("openapi_snapshots")
     .findOne({ _id: new ObjectId(mongoSnapshotId) } as never);
   if (!doc) return null;
-  const spec = doc.spec as { paths?: Record<string, Record<string, unknown>> };
-  return spec.paths?.[path]?.[method.toLowerCase()] ?? null;
+  return extractEndpointFragment(doc.spec, method, path);
 }

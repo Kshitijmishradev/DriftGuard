@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { findReferencingDocPages, needsSemanticCheck } from "./docMatching.js";
+import {
+  findReferencingDocPages,
+  needsSemanticCheck,
+  docPagesToMarkVerified,
+  type DocVerdictTally,
+} from "./docMatching.js";
 
 describe("findReferencingDocPages", () => {
   const docs = [
@@ -97,5 +102,45 @@ describe("needsSemanticCheck", () => {
     const endpoint = { updated_at: "2025-01-01T00:00:00Z" };
     const doc = { last_verified_at: "2026-01-01T00:00:00Z", updated_at: "2025-06-01T00:00:00Z" };
     expect(needsSemanticCheck(endpoint, doc)).toBe(false);
+  });
+});
+
+describe("docPagesToMarkVerified", () => {
+  const tally = (clean: number, drifted: number): DocVerdictTally => ({ clean, drifted });
+
+  it("verifies a page whose every pairing came back clean", () => {
+    const verdicts = new Map([["doc-a", tally(3, 0)]]);
+    expect(docPagesToMarkVerified(verdicts)).toEqual(["doc-a"]);
+  });
+
+  it("does NOT verify a page with even one drifted pairing", () => {
+    // The bug this rule exists for: docs/api.mdx documents two
+    // endpoints, one accurate and one wrong. Stamping it off the
+    // accurate one makes needsSemanticCheck() skip the wrong one
+    // forever, so the real drift is never re-examined.
+    const verdicts = new Map([["doc-a", tally(1, 1)]]);
+    expect(docPagesToMarkVerified(verdicts)).toEqual([]);
+  });
+
+  it("does NOT verify a page that produced no clean verdicts at all", () => {
+    // Every check skipped, or the LLM was unreachable and returned no
+    // verdict. Nothing was proven, so nothing gets stamped — otherwise
+    // an Ollama outage would silently mark the whole repo accurate.
+    const verdicts = new Map([["doc-a", tally(0, 0)]]);
+    expect(docPagesToMarkVerified(verdicts)).toEqual([]);
+  });
+
+  it("judges each page independently", () => {
+    const verdicts = new Map([
+      ["doc-clean", tally(2, 0)],
+      ["doc-drifted", tally(5, 1)],
+      ["doc-untested", tally(0, 0)],
+      ["doc-also-clean", tally(1, 0)],
+    ]);
+    expect(docPagesToMarkVerified(verdicts).sort()).toEqual(["doc-also-clean", "doc-clean"]);
+  });
+
+  it("returns nothing when no semantic checks ran", () => {
+    expect(docPagesToMarkVerified(new Map())).toEqual([]);
   });
 });

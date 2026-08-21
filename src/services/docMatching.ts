@@ -34,10 +34,10 @@ const METHOD_TOKEN_RE = new RegExp(`\\b(${HTTP_METHODS.join("|")})\\b`, "gi");
  * Path params are normalized so `{id}` also matches docs written with
  * `:id` or a literal example value.
  */
-export function findReferencingDocPages(
+export function findReferencingDocPages<T extends { content: string }>(
   endpoint: Pick<EndpointRow, "path" | "method">,
-  docPages: Array<DocPageRow & { content: string }>
-): Array<DocPageRow & { content: string }> {
+  docPages: T[]
+): T[] {
   const regex = pathToBoundaryAwareRegex(endpoint.path);
   return docPages.filter((doc) => docReferencesEndpoint(doc.content, regex, endpoint.method));
 }
@@ -88,6 +88,39 @@ export function needsSemanticCheck(
   const endpointChangedAt = new Date(endpoint.updated_at).getTime();
   const docChangedAt = docPage.updated_at ? new Date(docPage.updated_at).getTime() : 0;
   return endpointChangedAt > verifiedAt || docChangedAt > verifiedAt;
+}
+
+/** How one doc page's endpoint pairings came out during a single drift check. */
+export interface DocVerdictTally {
+  clean: number;
+  drifted: number;
+}
+
+/**
+ * Which doc pages earned a `last_verified_at` stamp at the end of a run.
+ *
+ * The stamp means "this page was checked and found accurate", and
+ * needsSemanticCheck() uses it to skip pairs where nothing has changed
+ * since. That combination makes an over-eager stamp expensive rather
+ * than merely untidy: a page documenting several endpoints used to be
+ * stamped the moment *any one* of them verified clean, which then
+ * suppressed re-checks of the pairings on that same page that were
+ * still wrong. Resolve or ignore those events once and the page was
+ * never looked at again.
+ *
+ * So a page is only verified when every pairing examined this run came
+ * back clean. `clean > 0` matters too — a page whose checks were all
+ * skipped, or where the LLM was unreachable and returned no verdict,
+ * has proven nothing and must not be stamped.
+ */
+export function docPagesToMarkVerified(
+  verdicts: ReadonlyMap<string, DocVerdictTally>
+): string[] {
+  const verified: string[] = [];
+  for (const [docPageId, tally] of verdicts) {
+    if (tally.drifted === 0 && tally.clean > 0) verified.push(docPageId);
+  }
+  return verified;
 }
 
 export const DRIFT_SUMMARY_PREFIXES = {
