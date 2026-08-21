@@ -59,10 +59,33 @@ export function getRepoScanQueue(): Queue<RepoScanJobData> {
   return scanQueue;
 }
 
+/**
+ * Builds the job id that doubles as the idempotency key.
+ *
+ * Separated out and exported purely so it can be unit-tested, because
+ * getting it wrong is invisible until a real webhook arrives. The first
+ * version joined the parts with `:` — which BullMQ rejects outright
+ * (`Custom Id cannot contain :`, it reserves the colon for its own Redis
+ * key namespacing). Nothing caught it for two phases: seed:demo calls
+ * runDriftCheck() directly and the smoke suites drive the repository
+ * layer, so no test ever put a job on a real queue. It surfaced on the
+ * first genuine pull_request delivery, as a 500.
+ *
+ * Underscore is safe, and the parts have fixed shapes (uuid, hex sha,
+ * integer) so there is no ambiguity from the separator appearing inside
+ * a component.
+ */
+export function buildJobId(
+  prefix: string,
+  data: { repoId: string; commitSha: string; pullRequestNumber?: number }
+): string {
+  const pr = data.pullRequestNumber ? `_pr${data.pullRequestNumber}` : "";
+  return `${prefix}_${data.repoId}_${data.commitSha}${pr}`;
+}
+
 export async function enqueueDriftCheck(data: DriftCheckJobData): Promise<void> {
   // Dedup key: never queue more than one pending check per repo+commit.
-  const jobId = `${data.repoId}:${data.commitSha}${data.pullRequestNumber ? `:pr${data.pullRequestNumber}` : ""}`;
-  await getDriftCheckQueue().add("check", data, { jobId });
+  await getDriftCheckQueue().add("check", data, { jobId: buildJobId("check", data) });
 }
 
 /**
@@ -79,6 +102,5 @@ export async function enqueueDriftCheck(data: DriftCheckJobData): Promise<void> 
  * delivery for the same commit is a no-op rather than a second full scan.
  */
 export async function enqueueRepoScan(data: RepoScanJobData): Promise<void> {
-  const jobId = `scan:${data.repoId}:${data.commitSha}${data.pullRequestNumber ? `:pr${data.pullRequestNumber}` : ""}`;
-  await getRepoScanQueue().add("scan", data, { jobId });
+  await getRepoScanQueue().add("scan", data, { jobId: buildJobId("scan", data) });
 }
