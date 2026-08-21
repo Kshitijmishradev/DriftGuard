@@ -12,6 +12,8 @@ declare global {
     interface Request {
       userId?: string;
       apiKeyId?: string;
+      /** Set by middleware/requestContext.ts, before authentication runs. */
+      requestId?: string;
     }
   }
 }
