@@ -40,8 +40,24 @@ const envSchema = z.object({
   OLLAMA_BASE_URL: z.string().default("http://localhost:11434"),
   OLLAMA_MODEL: z.string().default("llama3.1"),
 
-  JWT_SECRET: z.string().default("change-me-in-production"),
-  API_KEY_SALT: z.string().default("change-me-in-production"),
+  // Anthropic has no public embeddings API, so this is Ollama-only for
+  // now. nomic-embed-text outputs 768-dim vectors — matches the
+  // doc_pages.embedding column (see migration 002). If you change this,
+  // you must also change the column's dimension and re-embed everything.
+  // `ollama pull nomic-embed-text` once before first use.
+  OLLAMA_EMBED_MODEL: z.string().default("nomic-embed-text"),
+
+  // Port the standalone MCP server (src/mcp/server.ts) listens on.
+  MCP_PORT: z.coerce.number().default(4100),
+
+  // No default, and a length floor: this keys the HMAC over every stored
+  // API key (lib/apiKey.ts). A default here would mean a deploy that
+  // forgot to set it silently hashes every credential with a string
+  // that's published in this repo — which destroys the exact property
+  // the keyed hash exists to provide (a leaked database must not yield
+  // forgeable keys). Generate one with:
+  //   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+  API_KEY_SALT: z.string().min(32, "API_KEY_SALT must be at least 32 characters — generate a random one, don't invent it by hand"),
 });
 
 const parsed = envSchema.safeParse(process.env);
