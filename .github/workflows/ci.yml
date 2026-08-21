@@ -33,6 +33,12 @@ jobs:
       MONGODB_URI: mongodb://localhost:27017
       MONGODB_DB: driftguard
       REDIS_URL: redis://localhost:6379
+      # Required since Phase 4.1: config validation enforces a 32-char
+      # minimum and there is deliberately no default, so every command
+      # that loads config — including `npm run migrate` — exits 1
+      # without it. Not a secret: CI issues no keys anyone can use.
+      API_KEY_SALT: ci_only_not_a_secret_0000000000000000
+      LLM_PROVIDER: ollama
 
     steps:
       - uses: actions/checkout@v4
