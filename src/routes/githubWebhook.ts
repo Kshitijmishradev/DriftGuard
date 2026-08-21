@@ -21,14 +21,31 @@ githubWebhookRouter.post(
     }
 
     const payload = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : String(req.body);
+    const webhooks = getGithubApp().webhooks;
+
+    // Verification and dispatch are two separate steps on purpose.
+    //
+    // verifyAndReceive() collapses them: Octokit rethrows any error a
+    // handler threw as an AggregateError from the same call that checks
+    // the HMAC, so the catch block could not tell "this request is
+    // forged" from "Postgres was briefly down". Everything came back as
+    // 400 webhook_verification_failed — which is both a lie in the
+    // delivery log and, because 4xx tells GitHub not to retry, a silent
+    // permanent drop of a legitimate event.
+    if (!(await webhooks.verify(payload, signature))) {
+      console.warn(`[github webhook] signature rejected for delivery ${id} (${name})`);
+      res.status(400).json({ error: "webhook_verification_failed" });
+      return;
+    }
 
     try {
-      await getGithubApp().webhooks.verifyAndReceive({ id, name: name as never, payload, signature });
+      await webhooks.receive({ id, name: name as never, payload: JSON.parse(payload) });
     } catch (err) {
-      // Signature mismatch or unregistered event name — respond 400 so
-      // GitHub's delivery log shows a clear failure instead of a 500.
-      console.warn(`[github webhook] rejected delivery ${id} (${name}):`, err);
-      res.status(400).json({ error: "webhook_verification_failed" });
+      // The signature was good, so this is our bug or our outage, not a
+      // bad caller. 500 is both honest and useful: GitHub retries 5xx,
+      // which is exactly what we want for a transient failure.
+      console.error(`[github webhook] handler failed for delivery ${id} (${name}):`, err);
+      res.status(500).json({ error: "webhook_handler_failed", deliveryId: id });
       return;
     }
 
