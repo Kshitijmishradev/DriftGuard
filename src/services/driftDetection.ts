@@ -9,6 +9,7 @@ import {
 } from "../repositories/driftEvents.js";
 import { getDocSnapshotContent, getOpenApiEndpointFragment } from "./snapshots.js";
 import { extractEndpointFragment } from "./openapiParser.js";
+import { counter, elapsed, method, truncate } from "../lib/progress.js";
 import type { PreviewScan } from "./scan.js";
 import {
   findReferencingDocPages,
@@ -61,10 +62,18 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
   // docPagesToMarkVerified().
   const docVerdicts = new Map<string, DocVerdictTally>();
 
-  for (const endpoint of endpoints) {
+  const startedAt = Date.now();
+  console.log(
+    `[drift] ${repo.owner}/${repo.name}@${data.commitSha.slice(0, 7)} — ` +
+      `${endpoints.length} endpoint(s), ${docPages.length} doc page(s)`
+  );
+
+  for (const [index, endpoint] of endpoints.entries()) {
     const referencingDocs = findReferencingDocPages(endpoint, docPagesWithContent);
+    const label = `${counter(index + 1, endpoints.length)}  ${method(endpoint.method)} ${truncate(endpoint.path)}`;
 
     if (referencingDocs.length === 0) {
+      console.log(`[drift] ${label}  UNDOCUMENTED`);
       // Counted here, before the dedup check below, because this counter
       // reports what the scan *found*. Incrementing it after the early
       // return meant a repo with real undocumented endpoints logged
@@ -103,8 +112,16 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
       docPageId: null,
     });
 
+    const stale = referencingDocs.filter((doc) => needsSemanticCheck(endpoint, doc));
+    console.log(
+      `[drift] ${label}  ${referencingDocs.length} page(s)` +
+        (stale.length === 0 ? "  all verified, skipping" : `, ${stale.length} to check`)
+    );
+
     for (const doc of referencingDocs) {
-      if (!needsSemanticCheck(endpoint, doc)) continue; // already verified since the last change — skip
+      // Already verified since the last change to either side — nothing
+      // has happened that could have made this pair wrong.
+      if (!needsSemanticCheck(endpoint, doc)) continue;
 
       semanticCheckCount++;
 
@@ -112,12 +129,17 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
         ? await getOpenApiEndpointFragment(endpoint.mongo_snapshot_id, endpoint.method, endpoint.path)
         : null;
 
+      const checkStartedAt = Date.now();
       const result = await checkSemanticDrift({
         endpointMethod: endpoint.method,
         endpointPath: endpoint.path,
         specFragment,
         docContent: doc.content,
       });
+      console.log(
+        `[drift]            ↳ ${truncate(doc.file_path)}  ${elapsed(checkStartedAt)}  ` +
+          (!result ? "no verdict (model unavailable)" : result.severity === "none" ? "clean" : result.severity)
+      );
 
       if (!result) {
         // LLM unavailable/unconfigured/failed — structural checks already
@@ -186,10 +208,9 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
   }
 
   console.log(
-    `[drift] ${repo.owner}/${repo.name}@${data.commitSha.slice(0, 7)}: ` +
-      `${endpoints.length} endpoint(s), ${undocumentedCount} undocumented, ` +
-      `${semanticCheckCount} semantic check(s) run, ${driftFoundCount} drift event(s) created, ` +
-      `${driftResolvedCount} auto-resolved, ${verifiedDocPageIds.length} doc page(s) verified`
+    `[drift] done in ${elapsed(startedAt)} — ${undocumentedCount} undocumented, ` +
+      `${semanticCheckCount} semantic check(s) run, ${driftFoundCount} event(s) created, ` +
+      `${driftResolvedCount} auto-resolved, ${verifiedDocPageIds.length} page(s) verified`
   );
 }
 
@@ -257,10 +278,20 @@ export async function analyzePreviewDrift(
   let semanticChecksRun = 0;
   let semanticChecksSkipped = 0;
 
-  for (const endpoint of preview.endpoints) {
+  const total = preview.endpoints.length;
+  const startedAt = Date.now();
+
+  console.log(
+    `[analyze] ${total} endpoint(s) against ${preview.docPages.length} doc page(s)` +
+      `, ceiling ${maxSemanticChecks} semantic check(s)`
+  );
+
+  for (const [index, endpoint] of preview.endpoints.entries()) {
     const referencingDocs = findReferencingDocPages(endpoint, preview.docPages);
+    const label = `${counter(index + 1, total)}  ${method(endpoint.method)} ${truncate(endpoint.path)}`;
 
     if (referencingDocs.length === 0) {
+      console.log(`[analyze] ${label}  UNDOCUMENTED`);
       findings.push({
         kind: "undocumented",
         method: endpoint.method,
@@ -271,22 +302,33 @@ export async function analyzePreviewDrift(
       continue;
     }
 
+    console.log(`[analyze] ${label}  ${referencingDocs.length} page(s)`);
+
     // Unlike the canonical path there is no last_verified_at to consult
     // — a preview is a fresh question every time — so every documented
     // endpoint is eligible, up to the ceiling.
     for (const doc of referencingDocs) {
       if (semanticChecksRun >= maxSemanticChecks) {
         semanticChecksSkipped++;
+        console.log(`[analyze]            ↳ ${truncate(doc.filePath)}  skipped (ceiling reached)`);
         continue;
       }
       semanticChecksRun++;
 
+      const checkStartedAt = Date.now();
       const result = await checkSemanticDrift({
         endpointMethod: endpoint.method,
         endpointPath: endpoint.path,
         specFragment: extractEndpointFragment(preview.spec, endpoint.method, endpoint.path),
         docContent: doc.content,
       });
+      const took = elapsed(checkStartedAt);
+
+      // The verdict is printed per pair because this is the expensive,
+      // opaque part: a model returning "mismatch" on a page you believe
+      // is accurate is worth seeing as it happens, not buried in a total.
+      const verdict = !result ? "no verdict (model unavailable)" : result.severity === "none" ? "clean" : result.severity;
+      console.log(`[analyze]            ↳ ${truncate(doc.filePath)}  ${took}  ${verdict}`);
 
       if (!result || result.severity === "none") continue;
 
@@ -302,9 +344,16 @@ export async function analyzePreviewDrift(
     }
   }
 
+  const undocumented = findings.filter((f) => f.kind === "undocumented").length;
+  console.log(
+    `[analyze] done in ${elapsed(startedAt)} — ${undocumented} undocumented, ` +
+      `${findings.length - undocumented} mismatch(es), ${semanticChecksRun} check(s) run` +
+      (semanticChecksSkipped > 0 ? `, ${semanticChecksSkipped} skipped` : "")
+  );
+
   return {
     findings,
-    endpointsAnalyzed: preview.endpoints.length,
+    endpointsAnalyzed: total,
     semanticChecksRun,
     semanticChecksSkipped,
   };

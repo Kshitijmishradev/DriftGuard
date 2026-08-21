@@ -10,6 +10,7 @@ import { upsertEndpoint, markMissingEndpointsDeprecated } from "../repositories/
 import { upsertDocPage, updateDocPageEmbedding, getDocPageByPath } from "../repositories/docPages.js";
 import { enqueueDriftCheck } from "../jobs/queue.js";
 import { embedText } from "./embeddings.js";
+import { counter, elapsed, truncate } from "../lib/progress.js";
 
 /** Common locations to probe for an OpenAPI spec when a repo hasn't told us where it is. */
 const OPENAPI_SPEC_CANDIDATES = [
@@ -81,6 +82,7 @@ export async function previewScanAtCommit(
   repo: RepoRow,
   commitSha: string
 ): Promise<PreviewScan> {
+  const startedAt = Date.now();
   const specPath = repo.openapi_spec_path ?? (await probeForSpecPath(octokit, repo, commitSha));
 
   let spec: unknown = null;
@@ -104,17 +106,24 @@ export async function previewScanAtCommit(
     (entry) => entry.path.startsWith(prefix) && extensions.some((ext) => entry.path.endsWith(ext))
   );
 
+  console.log(
+    `[scan:preview] ${repo.owner}/${repo.name}@${commitSha.slice(0, 7)} — ` +
+      `spec ${specPath ?? "not found"}, ${endpoints.length} endpoint(s), ${docFiles.length} doc file(s)`
+  );
+
   const docPages = [];
-  for (const file of docFiles) {
-    docPages.push({
-      filePath: file.path,
-      content: await getBlobContent(octokit, repo.owner, repo.name, file.sha),
-    });
+  for (const [index, file] of docFiles.entries()) {
+    const fetchedAt = Date.now();
+    const content = await getBlobContent(octokit, repo.owner, repo.name, file.sha);
+    docPages.push({ filePath: file.path, content });
+    console.log(
+      `[scan:preview] ${counter(index + 1, docFiles.length)}  ${truncate(file.path)}  ` +
+        `${(content.length / 1024).toFixed(1)}kb  ${elapsed(fetchedAt)}`
+    );
   }
 
   console.log(
-    `[scan:preview] ${repo.owner}/${repo.name}@${commitSha.slice(0, 7)}: ` +
-      `${endpoints.length} endpoint(s), ${docPages.length} doc page(s), nothing persisted`
+    `[scan:preview] read in ${elapsed(startedAt)} — nothing persisted (preview scans never write)`
   );
 
   return { specPath, spec, endpoints, docPages };
@@ -206,8 +215,12 @@ async function scanDocPages(octokit: InstanceType<typeof Octokit>, repo: RepoRow
   );
 
   let changedCount = 0;
+  const startedAt = Date.now();
 
-  for (const file of docFiles) {
+  console.log(`[scan] ${repo.owner}/${repo.name}: ${docFiles.length} doc file(s) matching ${repo.docs_glob}`);
+
+  for (const [index, file] of docFiles.entries()) {
+    const fileStartedAt = Date.now();
     const content = await getBlobContent(octokit, repo.owner, repo.name, file.sha);
     const contentHash = sha256(content);
 
@@ -261,9 +274,17 @@ async function scanDocPages(octokit: InstanceType<typeof Octokit>, repo: RepoRow
         }
       }
     }
+
+    // One line per file, because this loop is a blob fetch plus a Mongo
+    // write plus a model call each — the slowest part of a canonical
+    // scan, and previously entirely silent.
+    console.log(
+      `[scan] ${counter(index + 1, docFiles.length)}  ${truncate(file.path)}  ` +
+        `${elapsed(fileStartedAt)}  ${changed ? "changed, re-embedded" : "unchanged"}`
+    );
   }
 
   console.log(
-    `[scan] ${repo.owner}/${repo.name}: scanned ${docFiles.length} doc page(s), ${changedCount} changed`
+    `[scan] ${repo.owner}/${repo.name}: ${docFiles.length} doc page(s) in ${elapsed(startedAt)}, ${changedCount} changed`
   );
 }
