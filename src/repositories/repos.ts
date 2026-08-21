@@ -49,7 +49,67 @@ export async function findRepoByGithubId(githubRepoId: number): Promise<RepoRow 
   return rows[0] ?? null;
 }
 
-export async function findRepoById(id: string): Promise<RepoRow | null> {
+/**
+ * Every read below is scoped to the calling user by joining through
+ * `installations.installed_by_user_id` — the ownership link recorded
+ * from the webhook's `sender` (see services/ingestion.ts). There is
+ * deliberately no unscoped "list all repos" function: an unscoped query
+ * that merely *happens* not to be called from a route today is one
+ * careless import away from becoming a data leak, so the safe version
+ * is the only version available.
+ *
+ * Scope of "owner": the GitHub user who installed the app. Team members
+ * of an org installation are NOT covered — that needs an explicit
+ * memberships/teams model, which is a product decision rather than a
+ * missing line of SQL. Called out in the README as a known boundary.
+ */
+const SCOPED_REPO_SELECT = `
+  SELECT r.* FROM repos r
+  JOIN installations i ON i.id = r.installation_id
+  WHERE i.installed_by_user_id = $1
+`;
+
+export async function listReposForUser(userId: string): Promise<RepoRow[]> {
+  const { rows } = await pgPool.query<RepoRow>(
+    `${SCOPED_REPO_SELECT} AND r.is_active = true ORDER BY r.owner, r.name`,
+    [userId]
+  );
+  return rows;
+}
+
+export async function findRepoByIdForUser(userId: string, id: string): Promise<RepoRow | null> {
+  const { rows } = await pgPool.query<RepoRow>(`${SCOPED_REPO_SELECT} AND r.id = $2`, [userId, id]);
+  return rows[0] ?? null;
+}
+
+/**
+ * Looked up by owner/name rather than by our internal id or GitHub's
+ * numeric id because that's the only identifying info an MCP client
+ * (an AI agent, a human's editor) actually has — it knows "which repo
+ * am I in", not our database's primary key. Still user-scoped: owner
+ * and name are public strings, so without the scope this would be an
+ * open read of any tracked repo by anyone who can guess a repo name.
+ */
+export async function findRepoByOwnerAndNameForUser(
+  userId: string,
+  owner: string,
+  name: string
+): Promise<RepoRow | null> {
+  const { rows } = await pgPool.query<RepoRow>(
+    `${SCOPED_REPO_SELECT} AND r.owner = $2 AND r.name = $3 AND r.is_active = true`,
+    [userId, owner, name]
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * Unscoped by necessity — the ingestion pipeline and drift worker run
+ * as the system, reacting to GitHub webhooks and queue jobs rather than
+ * to an authenticated user. Kept deliberately separate from the scoped
+ * reads above so "which of these is safe to call from a route handler"
+ * is answerable by name alone.
+ */
+export async function findRepoByIdInternal(id: string): Promise<RepoRow | null> {
   const { rows } = await pgPool.query<RepoRow>(`SELECT * FROM repos WHERE id = $1`, [id]);
   return rows[0] ?? null;
 }
