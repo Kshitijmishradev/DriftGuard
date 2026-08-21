@@ -1,7 +1,7 @@
-import { findRepoById } from "../repositories/repos.js";
+import { findRepoByIdInternal } from "../repositories/repos.js";
 import { listEndpointsForRepo } from "../repositories/endpoints.js";
 import { listDocPagesForRepo, markDocPageVerified, type DocPageRow } from "../repositories/docPages.js";
-import { createDriftEvent, hasOpenDriftEvent } from "../repositories/driftEvents.js";
+import { createDriftEvent, hasOpenDriftEvent, resolveStaleDriftEvents } from "../repositories/driftEvents.js";
 import { getDocSnapshotContent, getOpenApiEndpointFragment } from "./snapshots.js";
 import { findReferencingDocPages, needsSemanticCheck, DRIFT_SUMMARY_PREFIXES } from "./docMatching.js";
 import { checkSemanticDrift } from "./llm/index.js";
@@ -20,7 +20,7 @@ import type { DriftCheckJobData } from "../jobs/queue.js";
  *     picked by LLM_PROVIDER — see services/llm/index.ts).
  */
 export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
-  const repo = await findRepoById(data.repoId);
+  const repo = await findRepoByIdInternal(data.repoId);
   if (!repo) {
     console.warn(`[drift] repo ${data.repoId} not found (deleted since the job was queued?) — skipping`);
     return;
@@ -39,6 +39,7 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
   let undocumentedCount = 0;
   let semanticCheckCount = 0;
   let driftFoundCount = 0;
+  let driftResolvedCount = 0;
 
   for (const endpoint of endpoints) {
     const referencingDocs = findReferencingDocPages(endpoint, docPagesWithContent);
@@ -62,6 +63,12 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
       driftFoundCount++;
       continue;
     }
+
+    // The endpoint IS documented now. If we'd previously flagged it as
+    // undocumented, that's fixed — close it. Without this, a drift event
+    // stays open forever after the problem is solved, and the dashboard
+    // slowly fills with issues that no longer exist.
+    driftResolvedCount += await resolveStaleDriftEvents(endpoint.id, DRIFT_SUMMARY_PREFIXES.undocumented);
 
     for (const doc of referencingDocs) {
       if (!needsSemanticCheck(endpoint, doc)) continue; // already verified since the last change — skip
@@ -88,6 +95,13 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
 
       if (result.severity === "none") {
         await markDocPageVerified(doc.id);
+        // Same reasoning as the structural close above, but scoped to
+        // the semantic prefix only — a clean semantic verdict says
+        // nothing about whether some *other* endpoint issue is still real.
+        driftResolvedCount += await resolveStaleDriftEvents(
+          endpoint.id,
+          DRIFT_SUMMARY_PREFIXES.semanticMismatch
+        );
         continue;
       }
 
@@ -112,7 +126,8 @@ export async function runDriftCheck(data: DriftCheckJobData): Promise<void> {
   console.log(
     `[drift] ${repo.owner}/${repo.name}@${data.commitSha.slice(0, 7)}: ` +
       `${endpoints.length} endpoint(s), ${undocumentedCount} undocumented, ` +
-      `${semanticCheckCount} semantic check(s) run, ${driftFoundCount} drift event(s) created`
+      `${semanticCheckCount} semantic check(s) run, ${driftFoundCount} drift event(s) created, ` +
+      `${driftResolvedCount} auto-resolved`
   );
 }
 
