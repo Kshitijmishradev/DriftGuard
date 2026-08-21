@@ -1,6 +1,6 @@
 import type { Octokit } from "@octokit/core";
 import type { RepoRow } from "../repositories/repos.js";
-import type { PreviewFinding } from "./driftDetection.js";
+import type { PreviewAnalysis, PreviewFinding } from "./driftDetection.js";
 
 /**
  * Phase 5: reports drift back onto the pull request that caused it.
@@ -35,9 +35,10 @@ export async function reportDriftOnPullRequest(
   repo: RepoRow,
   pullRequestNumber: number,
   headSha: string,
-  findings: PreviewFinding[]
+  analysis: PreviewAnalysis
 ): Promise<PrReportResult> {
-  const body = renderComment(findings, headSha);
+  const { findings } = analysis;
+  const body = renderComment(analysis, headSha);
   const commentUrl = await upsertComment(octokit, repo, pullRequestNumber, body);
 
   const breakingCount = findings.filter((f) => f.severity === "breaking").length;
@@ -135,15 +136,26 @@ async function setCommitStatus(
   });
 }
 
-export function renderComment(findings: PreviewFinding[], headSha: string): string {
+export function renderComment(analysis: PreviewAnalysis, headSha: string): string {
+  const { findings, semanticChecksSkipped } = analysis;
   const short = headSha.slice(0, 7);
+
+  // Stated whenever checks were capped, in both the clean and the dirty
+  // case. "No issues found" and "no issues found in the part I looked
+  // at" are different claims, and only one of them is true here.
+  const skippedNote =
+    semanticChecksSkipped > 0
+      ? `\n\n> ⚠️ ${count(semanticChecksSkipped, "endpoint/page pair")} went unchecked — this run hit its ` +
+        `analysis ceiling, so treat the result as a floor, not a total.`
+      : "";
 
   if (findings.length === 0) {
     return [
       COMMENT_MARKER,
       "### ✅ Documentation is in sync",
       "",
-      `Every endpoint in the OpenAPI spec at \`${short}\` has documentation, and nothing in those docs contradicts it.`,
+      `Every endpoint in the OpenAPI spec at \`${short}\` has documentation, and nothing in those docs contradicts it.` +
+        skippedNote,
     ].join("\n");
   }
 
@@ -156,7 +168,8 @@ export function renderComment(findings: PreviewFinding[], headSha: string): stri
     `### ${breaking > 0 ? "⚠️" : "📝"} Documentation drift detected`,
     "",
     `${count(findings.length, "issue")} at \`${short}\`` +
-      (breaking > 0 ? ` — ${breaking} of them breaking.` : "."),
+      (breaking > 0 ? ` — ${breaking} of them breaking.` : ".") +
+      skippedNote,
     "",
   ];
 
