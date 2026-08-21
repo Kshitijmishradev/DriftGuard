@@ -8,24 +8,55 @@ import type { DocPageRow } from "../repositories/docPages.js";
  * services.
  */
 
+const HTTP_METHODS = ["get", "post", "put", "patch", "delete", "head", "options"] as const;
+const METHOD_TOKEN_RE = new RegExp(`\\b(${HTTP_METHODS.join("|")})\\b`, "gi");
+
 /**
  * Which doc pages plausibly describe this endpoint. Heuristic, not
- * exact — but boundary-aware: a naive `content.includes(path)` check
- * would wrongly match "/v1/users" *inside* a doc that only mentions
- * "/v1/users/{id}" (one path is literally a substring of the other).
- * This builds a regex that requires the match not be immediately
- * followed by another path segment, so "/v1/users" and
- * "/v1/users/{id}" are treated as the distinct endpoints they are.
+ * exact, and deliberately careful about two different ways the obvious
+ * implementation gets it wrong:
  *
- * Also normalizes `{param}`-style placeholders to match docs that
- * render them differently (`:id`, a literal example value, etc).
+ * 1. **Path boundaries.** A naive `content.includes(path)` would match
+ *    "/v1/users" inside a doc that only documents "/v1/users/{id}",
+ *    since one is literally a substring of the other. The regex below
+ *    requires the match not be followed by another path segment.
+ *
+ * 2. **Method awareness.** Matching on path alone means `POST /v1/users`
+ *    counts as documented merely because some doc says
+ *    `GET /v1/users` — so adding a new method to an existing path, one
+ *    of the most common real-world drift cases there is, would never be
+ *    reported. The rule here: for each place the path appears, look at
+ *    that line. If the line names an HTTP method, it only counts for
+ *    *that* method. If the line names none, it counts for any method —
+ *    prose like "the /v1/users endpoint accepts..." shouldn't be
+ *    punished for being method-agnostic.
+ *
+ * Path params are normalized so `{id}` also matches docs written with
+ * `:id` or a literal example value.
  */
 export function findReferencingDocPages(
-  endpoint: Pick<EndpointRow, "path">,
+  endpoint: Pick<EndpointRow, "path" | "method">,
   docPages: Array<DocPageRow & { content: string }>
 ): Array<DocPageRow & { content: string }> {
   const regex = pathToBoundaryAwareRegex(endpoint.path);
-  return docPages.filter((doc) => regex.test(doc.content));
+  return docPages.filter((doc) => docReferencesEndpoint(doc.content, regex, endpoint.method));
+}
+
+function docReferencesEndpoint(content: string, pathRegex: RegExp, method: string): boolean {
+  const wanted = method.toLowerCase();
+
+  for (const line of content.split(/\r?\n/)) {
+    if (!pathRegex.test(line)) continue;
+
+    const methodsOnLine = (line.match(METHOD_TOKEN_RE) ?? []).map((m) => m.toLowerCase());
+
+    // No method named on this line — ambiguous prose, count it.
+    if (methodsOnLine.length === 0) return true;
+
+    if (methodsOnLine.includes(wanted)) return true;
+  }
+
+  return false;
 }
 
 function pathToBoundaryAwareRegex(path: string): RegExp {
@@ -62,4 +93,5 @@ export function needsSemanticCheck(
 export const DRIFT_SUMMARY_PREFIXES = {
   undocumented: "Undocumented endpoint:",
   semanticMismatch: "Documentation mismatch:",
+  agentReported: "Agent-reported issue:",
 } as const;
