@@ -52,8 +52,24 @@ export async function hasOpenDriftEvent(endpointId: string, summaryPrefix: strin
   return rows.length > 0;
 }
 
-export async function listDriftEventsForRepo(repoId: string, status?: string) {
+/** Same dedup check as hasOpenDriftEvent, but for doc-scoped events (e.g. agent reports) that have no endpoint_id. */
+export async function hasOpenDriftEventForDocPage(docPageId: string, summaryPrefix: string): Promise<boolean> {
   const { rows } = await pgPool.query(
+    `SELECT 1 FROM drift_events
+     WHERE doc_page_id = $1 AND status = 'open' AND summary LIKE $2
+     LIMIT 1`,
+    [docPageId, `${summaryPrefix}%`]
+  );
+  return rows.length > 0;
+}
+
+export type DriftEventStatus = "acknowledged" | "resolved" | "ignored";
+
+export async function listDriftEventsForRepo(
+  repoId: string,
+  status?: string
+): Promise<DriftEventRow[]> {
+  const { rows } = await pgPool.query<DriftEventRow>(
     status
       ? `SELECT * FROM drift_events WHERE repo_id = $1 AND status = $2 ORDER BY created_at DESC`
       : `SELECT * FROM drift_events WHERE repo_id = $1 ORDER BY created_at DESC`,
@@ -62,14 +78,51 @@ export async function listDriftEventsForRepo(repoId: string, status?: string) {
   return rows;
 }
 
-export async function resolveStaleDriftEvents(endpointId: string): Promise<number> {
-  // Called when a fresh semantic check comes back clean — auto-resolve
-  // any previously open "semantic_mismatch"-style events for this
-  // endpoint rather than leaving stale flags around forever.
+/**
+ * Status transition, scoped to the caller in a single statement rather
+ * than a read-then-write: the ownership check and the update happen in
+ * one round trip, so there's no window where the row could be deleted
+ * (drift_events cascades from repos) between "confirmed it exists" and
+ * "updated it" — which previously returned HTTP 200 with a null body.
+ * A null return here means "doesn't exist OR isn't yours", deliberately
+ * indistinguishable so this can't be used to probe for other users' ids.
+ */
+export async function updateDriftEventStatusForUser(
+  userId: string,
+  id: string,
+  status: DriftEventStatus
+): Promise<DriftEventRow | null> {
+  const { rows } = await pgPool.query<DriftEventRow>(
+    `UPDATE drift_events de
+     SET status = $3,
+         resolved_at = CASE WHEN $3 = 'resolved' THEN now() ELSE NULL END
+     FROM repos r
+     JOIN installations i ON i.id = r.installation_id
+     WHERE de.id = $2
+       AND de.repo_id = r.id
+       AND i.installed_by_user_id = $1
+     RETURNING de.*`,
+    [userId, id, status]
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * Called when a fresh semantic check comes back clean. Only resolves
+ * events matching `summaryPrefix` — a clean *semantic* verdict says
+ * nothing about whether the endpoint is still undocumented, so the
+ * previous unfiltered version would silently resolve a genuine
+ * "Undocumented endpoint" event and make real drift vanish from the
+ * dashboard. Mirrors the prefix filter hasOpenDriftEvent already uses.
+ */
+export async function resolveStaleDriftEvents(
+  endpointId: string,
+  summaryPrefix: string
+): Promise<number> {
   const { rowCount } = await pgPool.query(
     `UPDATE drift_events SET status = 'resolved', resolved_at = now()
-     WHERE endpoint_id = $1 AND status = 'open'`,
-    [endpointId]
+     WHERE endpoint_id = $1 AND status = 'open' AND summary LIKE $2`,
+    [endpointId, `${summaryPrefix}%`]
   );
   return rowCount ?? 0;
 }
