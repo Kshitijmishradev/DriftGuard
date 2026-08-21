@@ -26,24 +26,44 @@ included) tends to split relational metadata from large content blobs.
 ## Architecture
 
 ```
-GitHub push/PR → Ingestion Service (Express + Octokit)
-                     │
-       ┌─────────────┼─────────────┐
-       ▼                           ▼
-   PostgreSQL                   MongoDB
- (repos, endpoints,         (raw doc/spec
-  drift_events)              snapshots)
-       │                           │
-       └─────────────┬─────────────┘
-                      ▼
-         Drift Detection Worker (BullMQ)
-        structural diff + Claude semantic check
-                      │
-       ┌──────────────┼───────────────┐
-       ▼               ▼               ▼
-   REST API       MCP Server      GitHub PR Bot
-  (Express)     (tools + RAG)    (comments/fixes)
+GitHub push/PR
+      │  webhook (HMAC-verified)
+      ▼
+Express route ──── verifies, resolves repo+owner, ENQUEUES, returns 202
+      │            ~50ms — nothing slow happens in the request
+      │  Redis / BullMQ
+      ▼
+┌─────────────────── Worker process ───────────────────┐
+│                                                       │
+│  repo-scan queue                drift-check queue     │
+│  ───────────────                ─────────────────     │
+│  push → canonical scan  ──────► structural diff       │
+│    tree, blobs, spec,           + LLM semantic check  │
+│    snapshots, embeddings                              │
+│                                                       │
+│  PR   → preview scan ─────────► same analysis,        │
+│    reads only, persists           in memory only      │
+│    NOTHING                            │               │
+└───────────────────────────────────────┼───────────────┘
+       │                    │           │
+       ▼                    ▼           ▼
+  PostgreSQL            MongoDB     GitHub PR bot
+ repos, endpoints,     raw doc +    comment + commit
+ doc_pages+vectors,      spec        status check
+ drift_events,         snapshots
+ users, api_keys
+       │
+       ├──────────────► REST API   (Express, API-key auth, per-user scoped)
+       └──────────────► MCP Server (get_current_docs, search_docs,
+                                    report_doc_issue — same API keys)
 ```
+
+Two things in that diagram are load-bearing rather than incidental. The
+webhook route does no content fetching at all, because GitHub closes the
+delivery window after ten seconds and a real repo's doc tree takes longer
+than that. And the PR path is *read-only by construction* — the schema has
+one `doc_pages` row per file path with no notion of a branch, so a PR scan
+that persisted anything would overwrite what the default branch says.
 
 ## Local development
 
@@ -73,23 +93,31 @@ curl localhost:4000/health
 > denied to create extension "vector"`. Verified this failure mode
 > locally while scaffolding — it's a real gotcha, not a hypothetical.
 
-## Setting up the GitHub App (needed from Phase 1 onward)
+## Setting up the GitHub App
 
-1. Go to <https://github.com/settings/apps/new>.
-2. **Webhook URL**: point it at `https://<your-tunnel-or-deploy-url>/webhooks/github`
-   (use `ngrok http 4000` or similar for local dev).
-3. **Webhook secret**: generate one, put it in `GITHUB_WEBHOOK_SECRET`.
-4. **Permissions**: Repository contents (read), Pull requests (read &
-   write), Metadata (read).
-5. **Subscribe to events**: `push`, `pull_request`.
+Full walkthrough, including how to verify each step actually worked:
+**[docs/github-app-setup.md](docs/github-app-setup.md)**.
+
+The short version:
+
+1. Create an app at <https://github.com/settings/apps/new>.
+2. **Webhook URL**: `https://<your-tunnel-or-deploy-url>/webhooks/github`
+   (`ngrok http 4000` for local dev).
+3. **Webhook secret**: generate one into `GITHUB_WEBHOOK_SECRET`.
+4. **Permissions** — all four are required, and the last one is easy to
+   miss:
+   - Repository contents: **read** (fetch the spec and doc pages)
+   - Metadata: **read** (mandatory for any app)
+   - Pull requests: **read & write** (post and edit the drift comment)
+   - Commit statuses: **write** (the `driftguard/docs` check — without
+     this, Phase 5 posts its comment and then 403s on the status)
+5. **Subscribe to events**: `installation`, `installation_repositories`,
+   `push`, `pull_request` — the four `src/config/github.ts` wires up.
 6. Generate a private key, save it as `github-app-private-key.pem` in the
-   repo root (gitignored), and point `GITHUB_APP_PRIVATE_KEY_PATH` at it.
-7. Note the **App ID** and **Client ID/Secret** into `.env`.
-8. Install the app on a test repo of yours (ideally one with an
-   `openapi.yaml` and a `docs/` folder) to start generating real events.
-9. Subscribe to `installation`, `installation_repositories`, `push`, and
-   `pull_request` — those are the four events Phase 1 handles (see
-   `src/config/github.ts` for the exact wiring).
+   repo root (gitignored), point `GITHUB_APP_PRIVATE_KEY_PATH` at it.
+7. Put the **App ID** and **Client ID/Secret** in `.env`.
+8. Install it on a test repo that has an `openapi.yaml` and a `docs/`
+   folder.
 
 ## Choosing an LLM provider (needed from Phase 2 onward)
 
@@ -562,6 +590,103 @@ Three gaps the Phase 4.1 review left open, closed together:
   happens in another process — the id is the only way to ask "which delivery
   produced this drift event?"
 
+## Phase 6: the case study
+
+Everything up to here proves the system *runs*. This is what tells you
+whether the thing it detects actually exists in the wild:
+
+```bash
+# GITHUB_TOKEN in .env first — anonymous GitHub allows 60 requests/hour,
+# and one repo's file tree can spend that.
+npm run case-study -- grafana/grafana gitea/gitea --semantic 25 --out reports/study.md
+```
+
+It resolves each repo's default branch, probes for an OpenAPI spec, reads
+`docs/**/*.{md,mdx}`, and writes a markdown report: endpoints found, doc
+pages read, undocumented endpoints as a percentage, and every contradiction
+the model flagged.
+
+Two properties make the output worth quoting:
+
+- **It runs the real analyser.** `previewScanAtCommit()` and
+  `analyzePreviewDrift()` are the exact functions the PR bot calls. There is
+  no case-study-specific detection path that could be tuned, consciously or
+  otherwise, toward a flattering number.
+- **It writes nothing.** The preview path exists because PR scans must not
+  overwrite default-branch state — and that same property is what lets this
+  point at any public repo with no GitHub App, no installation, and no row
+  in anyone's database.
+
+The report ends with its own caveats, because the number is only honest
+alongside them: doc matching is a heuristic that reads a generated reference
+table as "undocumented"; only `docs/` is searched; and semantic verdicts are
+one model's opinion, which on a small local model includes false positives.
+`--structural-only` skips the LLM entirely when you want the cheap,
+deterministic half.
+
+Semantic checks are capped (`--semantic N`, default 25 per repo) because a
+300-endpoint spec would otherwise fire 300 sequential model calls. When the
+cap bites, the report says so and calls its own contradiction count a floor
+rather than a total — a run that quietly stopped looking reads exactly like
+a run that found nothing.
+
+## Phase 7: demoing it
+
+Five minutes, no GitHub App, four terminals.
+
+```bash
+# 0. Infrastructure + models (once)
+docker run -d --name dg-pg -p 5432:5432 \
+  -e POSTGRES_USER=driftguard -e POSTGRES_PASSWORD=driftguard \
+  -e POSTGRES_DB=driftguard pgvector/pgvector:pg16
+docker run -d --name dg-mongo -p 27017:27017 mongo:7
+docker run -d --name dg-redis -p 6379:6379 redis:7
+ollama pull llama3.1 && ollama pull nomic-embed-text
+
+npm install && npm run migrate
+```
+
+```bash
+npm run dev          # terminal 1 — API + webhook receiver
+npm run worker:dev   # terminal 2 — scans and drift checks
+npm run mcp:dev      # terminal 3 — MCP server for agents
+npm run seed:demo    # terminal 4 — builds a tenant, prints an API key
+```
+
+`seed:demo` runs the real pipeline over a rigged fixture and should report
+two drift events: a structural one (`POST /v1/widgets` exists in the spec,
+no doc mentions it) and a semantic one (`GET /v1/widgets/{id}`'s doc claims
+a numeric id and a 200-with-null-body where the spec says UUID and 404).
+
+The structural finding is the one worth pointing at in conversation. `POST
+/v1/widgets` is undocumented *only* because the doc says `GET /v1/widgets` —
+a matcher comparing paths alone would call it documented and report nothing.
+Adding a method to an existing path is the most common real drift there is,
+and it's invisible without method-aware matching (`services/docMatching.ts`).
+
+Then, with the printed key:
+
+```bash
+export DG_KEY=dg_live_...
+
+curl -s localhost:4000/api/repos -H "Authorization: Bearer $DG_KEY" | jq
+curl -s "localhost:4000/api/drift-events?repoId=<id>&status=open" \
+  -H "Authorization: Bearer $DG_KEY" | jq
+
+# the agent-facing path
+curl -s localhost:4100/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer $DG_KEY" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"search_docs","arguments":{
+         "owner":"acme","repo":"widgets-api","query":"how do I list widgets"}}}'
+```
+
+Drop the `Authorization` header from either server and you get a 401 —
+including on the MCP write path, which was wide open until the Phase 4.1
+review.
+
 ## Project status
 
 - [x] Phase 0 — scaffold (Express+TS, Postgres+Mongo, Redis/BullMQ, CI)
@@ -571,20 +696,26 @@ Three gaps the Phase 4.1 review left open, closed together:
 - [x] Phase 4 — REST API + auth (+ 4.1: review fixes — MCP auth, per-user scoping)
 - [x] Phase 4.2 — hardening (pagination, per-key rate limiting, request IDs)
 - [x] Phase 5 — GitHub PR bot (comment + commit status, non-destructive PR scans)
-- [ ] Phase 6 — case study against real repos
-- [ ] Phase 7 — interview packaging
+- [x] Phase 6 — case study harness (`npm run case-study` against real public repos)
+- [x] Phase 7 — packaging (architecture, demo script, GitHub App walkthrough)
 
 ### What has and hasn't been exercised
 
-Everything above is covered by unit tests and, where the behaviour is
-really about what the database does under constraint pressure, by a smoke
-suite against a real Postgres. What that does **not** cover is the GitHub
-App path end to end: `seed:demo` writes fixtures directly and the smoke
-suites drive the repository layer, so no real webhook delivery has ever
-reached this code. Phase 5 in particular has been tested at the level of
-"does it render and scope correctly", not "does GitHub accept it". Running
-it against a scratch repo through an ngrok tunnel is the next real
-milestone.
+109 unit tests, plus five smoke suites that run against real Postgres,
+Mongo, Redis and Ollama rather than mocks — because the bugs that mattered
+most in this project were all of the form "this statement touches more rows
+than intended", which no amount of mocking can catch.
+
+What none of that covers is **the GitHub App path end to end**. `seed:demo`
+writes fixtures directly, the smoke suites drive the repository layer, and
+the case study reads public repos through a plain token. So no real webhook
+delivery has ever reached this code: Phase 5 is verified at the level of
+"does it render and scope correctly", not "does GitHub accept it".
+
+[docs/github-app-setup.md](docs/github-app-setup.md) is the walkthrough that
+closes that gap, with a check at every step. It also ends with an honest
+list of what would still need doing before this served anyone but its
+author.
 
 ## Scripts
 
@@ -597,6 +728,7 @@ milestone.
 | `npm run create-api-key -- --username <name>` | Bootstrap the first API key for a user (Phase 4+) |
 | `npm run link-installation` | List/claim installations that have no owner |
 | `npm run seed:demo` | Seed a full demo tenant (no GitHub App needed) |
+| `npm run case-study -- <owner/repo>...` | Run the real analyser against public repos, write a report (Phase 6) |
 | `npm run smoke:db` | Repository layer vs. real Postgres |
 | `npm run smoke:mcp` | Full MCP server vs. real Postgres+Mongo(+Ollama) |
 | `npm run smoke:api` | Full REST API vs. real Postgres |
