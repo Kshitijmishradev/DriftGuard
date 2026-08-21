@@ -2,25 +2,24 @@ import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler, HttpError } from "../middleware/errorHandler.js";
 import { uuidParam } from "../middleware/validate.js";
-import { listDriftEventsForRepo, updateDriftEventStatusForUser } from "../repositories/driftEvents.js";
+import { listDriftEventsPage, updateDriftEventStatusForUser } from "../repositories/driftEvents.js";
 import { findRepoByIdForUser } from "../repositories/repos.js";
+import { clampPageSize, decodeCursor } from "../lib/pagination.js";
 
 export const driftEventsRouter = Router();
 
 const listQuerySchema = z.object({
   repoId: z.string().uuid(),
   status: z.enum(["open", "acknowledged", "resolved", "ignored"]).optional(),
+  limit: z.coerce.number().int().positive().optional(),
+  cursor: z.string().optional(),
 });
 
 driftEventsRouter.get(
   "/",
   asyncHandler(async (req, res) => {
     // repoId is required rather than defaulting to "all repos" so the
-    // query is always index-backed on (repo_id, status). Note this
-    // scopes the query but does NOT bound the row count — a long-lived
-    // monorepo can accumulate thousands of events for one repo, so
-    // pagination is a genuine known gap, tracked in the README rather
-    // than papered over by this comment.
+    // query is always index-backed on (repo_id, status).
     const query = listQuerySchema.parse(req.query);
 
     // Ownership is enforced here, on the repo, because drift_events has
@@ -31,8 +30,16 @@ driftEventsRouter.get(
       throw new HttpError(404, "repo_not_found");
     }
 
-    const driftEvents = await listDriftEventsForRepo(query.repoId, query.status);
-    res.json({ driftEvents });
+    const page = await listDriftEventsPage({
+      repoId: query.repoId,
+      status: query.status,
+      limit: clampPageSize(query.limit),
+      // An unparseable cursor decodes to null and yields the first page
+      // rather than a 400 — see lib/pagination.ts.
+      cursor: decodeCursor(query.cursor),
+    });
+
+    res.json({ driftEvents: page.items, nextCursor: page.nextCursor });
   })
 );
 
