@@ -6,6 +6,7 @@ import {
   findInstallationByGithubId,
 } from "../repositories/installations.js";
 import { upsertRepo, deactivateRepo, findRepoByGithubId, type RepoRow } from "../repositories/repos.js";
+import { upsertUser } from "../repositories/users.js";
 import { scanRepoAtCommit } from "./scan.js";
 
 /**
@@ -18,12 +19,19 @@ import { scanRepoAtCommit } from "./scan.js";
 export async function handleInstallationCreated(
   payload: EmitterWebhookEvent<"installation.created">["payload"]
 ): Promise<void> {
+  // GitHub tells us exactly who clicked "Install" via `sender` — that's
+  // the ownership link every scoped API query depends on (see
+  // repositories/repos.ts). Without it, an installation belongs to
+  // nobody and its repos are invisible to the REST API and MCP server.
+  const ownerUserId = await resolveSenderUserId(payload.sender);
+
   const installation = await upsertInstallation({
     githubInstallationId: payload.installation.id,
     accountLogin: accountLogin(payload.installation.account),
     accountType: (payload.installation.account && "type" in payload.installation.account
       ? payload.installation.account.type
       : "User") as "User" | "Organization",
+    installedByUserId: ownerUserId,
   });
 
   for (const repo of payload.repositories ?? []) {
@@ -52,12 +60,19 @@ export async function handleInstallationDeleted(
 export async function handleInstallationRepositoriesChanged(
   payload: EmitterWebhookEvent<"installation_repositories">["payload"]
 ): Promise<void> {
+  // Also claims ownership here, not just on installation.created: this
+  // event can legitimately arrive first (webhook delivery order isn't
+  // guaranteed), and upsertInstallation COALESCEs so a null sender never
+  // clears an owner we already recorded.
+  const ownerUserId = await resolveSenderUserId(payload.sender);
+
   const installation = await upsertInstallation({
     githubInstallationId: payload.installation.id,
     accountLogin: accountLogin(payload.installation.account),
     accountType: (payload.installation.account && "type" in payload.installation.account
       ? payload.installation.account.type
       : "User") as "User" | "Organization",
+    installedByUserId: ownerUserId,
   });
 
   for (const repo of payload.repositories_added ?? []) {
@@ -155,4 +170,24 @@ async function ensureRepoRegistered(
 function accountLogin(account: { login?: string; slug?: string; name?: string | null } | null | undefined): string {
   if (!account) return "unknown";
   return account.login ?? account.slug ?? account.name ?? "unknown";
+}
+
+/**
+ * Turns the webhook's `sender` (the GitHub user who performed the
+ * action) into a DriftGuard user id, creating the user row on first
+ * sight. Returns null rather than throwing if the payload has no usable
+ * sender — an installation with no known owner is recoverable via
+ * `npm run link-installation`, but a webhook handler that threw here
+ * would drop the whole installation instead.
+ */
+async function resolveSenderUserId(
+  sender: { id?: number; login?: string; avatar_url?: string } | null | undefined
+): Promise<string | null> {
+  if (!sender?.id || !sender.login) return null;
+  const user = await upsertUser({
+    githubId: sender.id,
+    username: sender.login,
+    avatarUrl: sender.avatar_url ?? null,
+  });
+  return user.id;
 }
