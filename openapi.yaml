@@ -278,6 +278,15 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
+  /api/repos/{id}/rescan:
+    post:
+      tags: [Repositories]
+      summary: Force a re-scan of a repository
+      parameters:
+        - $ref: "#/components/parameters/PathId"
+      responses:
+        "202": { description: Scan enqueued }
+
   /webhooks/github:
     post:
       tags: [Webhooks]
