@@ -16,6 +16,8 @@
     "smoke:mcp": "tsx scripts/smoke-mcp.ts",
     "create-api-key": "tsx scripts/create-api-key.ts",
     "smoke:api": "tsx scripts/smoke-api.ts",
+    "smoke:drift": "tsx scripts/smoke-drift-scoping.ts",
+    "smoke:ingestion": "tsx scripts/smoke-ingestion.ts",
     "lint": "eslint src scripts",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "test": "vitest run",
