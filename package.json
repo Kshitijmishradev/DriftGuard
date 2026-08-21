@@ -10,17 +10,24 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "worker:dev": "tsx watch src/jobs/worker.ts",
+    "mcp:dev": "tsx watch src/mcp/server.ts",
     "migrate": "tsx src/db/migrate.ts",
     "smoke:db": "tsx scripts/smoke-repositories.ts",
-    "lint": "eslint src",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "smoke:mcp": "tsx scripts/smoke-mcp.ts",
+    "create-api-key": "tsx scripts/create-api-key.ts",
+    "smoke:api": "tsx scripts/smoke-api.ts",
+    "lint": "eslint src scripts",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "test": "vitest run",
+    "link-installation": "tsx scripts/link-installation.ts",
+    "seed:demo": "tsx scripts/seed-demo.ts"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.32.1",
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "@octokit/app": "^15.1.0",
     "@octokit/webhooks": "^13.3.0",
     "bullmq": "^5.28.0",
@@ -32,7 +39,7 @@
     "mongodb": "^6.10.0",
     "pg": "^8.13.1",
     "pgvector": "^0.2.0",
-    "zod": "^3.23.8"
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
@@ -41,7 +48,9 @@
     "@types/jsonwebtoken": "^9.0.7",
     "@types/node": "^22.9.0",
     "@types/pg": "^8.11.10",
+    "@types/supertest": "^7.2.1",
     "eslint": "^9.14.0",
+    "supertest": "^7.2.2",
     "tsx": "^4.19.2",
     "typescript": "^5.6.3",
     "typescript-eslint": "^8.67.0",
