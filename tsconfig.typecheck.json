@@ -1,0 +1,18 @@
+{
+  // tsconfig.json is the *build* config: rootDir is src/ so dist/ has a
+  // clean layout, which necessarily excludes scripts/ from compilation.
+  // But excluding them from compilation was also excluding them from
+  // `tsc --noEmit` — so the smoke scripts the README cites as primary
+  // verification (smoke-api, smoke-mcp, smoke-repositories) and the
+  // operational scripts (create-api-key, link-installation) were never
+  // type-checked at all, despite importing production modules.
+  //
+  // This config type-checks everything and emits nothing.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src/**/*.ts", "scripts/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}
