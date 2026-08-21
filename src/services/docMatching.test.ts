@@ -9,12 +9,12 @@ describe("findReferencingDocPages", () => {
   ];
 
   it("finds an exact path match", () => {
-    const matches = findReferencingDocPages({ path: "/v1/users" }, docs);
+    const matches = findReferencingDocPages({ path: "/v1/users", method: "get" }, docs);
     expect(matches.map((d) => d.file_path)).toEqual(["docs/users.mdx"]);
   });
 
   it("matches path-param endpoints against docs using a different placeholder style", () => {
-    const matches = findReferencingDocPages({ path: "/v1/users/{id}" }, docs);
+    const matches = findReferencingDocPages({ path: "/v1/users/{id}", method: "get" }, docs);
     expect(matches.map((d) => d.file_path)).toEqual(["docs/users-by-id.mdx"]);
   });
 
@@ -22,12 +22,54 @@ describe("findReferencingDocPages", () => {
     // "/v1/users" is a literal substring of "/v1/users/:id" — a naive
     // includes() check would wrongly attribute that doc to the
     // collection endpoint too. It shouldn't.
-    const matches = findReferencingDocPages({ path: "/v1/users" }, docs);
+    const matches = findReferencingDocPages({ path: "/v1/users", method: "get" }, docs);
     expect(matches.map((d) => d.file_path)).not.toContain("docs/users-by-id.mdx");
   });
 
+  it("does NOT treat a GET-only doc as documenting the POST on the same path", () => {
+    // The most common real drift case there is: someone adds a method to
+    // an existing path. Matching on path alone would call POST /v1/users
+    // documented purely because a doc mentions GET /v1/users.
+    const matches = findReferencingDocPages({ path: "/v1/users", method: "post" }, docs);
+    expect(matches).toEqual([]);
+  });
+
+  it("counts a method-agnostic mention for any method", () => {
+    // Prose that names the path but no verb shouldn't be punished for it.
+    const prose = [
+      {
+        id: "4",
+        repo_id: "r",
+        file_path: "docs/overview.mdx",
+        content_hash: "h",
+        mongo_snapshot_id: "m",
+        content: "The /v1/things endpoint is rate limited to 100 requests per minute.",
+      },
+    ];
+    for (const method of ["get", "post", "delete"]) {
+      const matches = findReferencingDocPages({ path: "/v1/things", method }, prose);
+      expect(matches.map((d) => d.file_path), `method=${method}`).toEqual(["docs/overview.mdx"]);
+    }
+  });
+
+  it("matches when the right method appears on any line mentioning the path", () => {
+    const multi = [
+      {
+        id: "5",
+        repo_id: "r",
+        file_path: "docs/multi.mdx",
+        content_hash: "h",
+        mongo_snapshot_id: "m",
+        content: "GET /v1/items lists items.\nPOST /v1/items creates one.",
+      },
+    ];
+    expect(findReferencingDocPages({ path: "/v1/items", method: "post" }, multi)).toHaveLength(1);
+    expect(findReferencingDocPages({ path: "/v1/items", method: "get" }, multi)).toHaveLength(1);
+    expect(findReferencingDocPages({ path: "/v1/items", method: "delete" }, multi)).toEqual([]);
+  });
+
   it("returns nothing when no doc page mentions the path at all", () => {
-    const matches = findReferencingDocPages({ path: "/v1/webhooks" }, docs);
+    const matches = findReferencingDocPages({ path: "/v1/webhooks", method: "get" }, docs);
     expect(matches).toEqual([]);
   });
 });
