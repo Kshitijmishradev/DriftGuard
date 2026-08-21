@@ -3,17 +3,34 @@ import { env } from "../config/env.js";
 import { connectMongo } from "../db/mongo.js";
 import { pgPool } from "../db/postgres.js";
 import { createRedisConnection } from "../config/redis.js";
-import { DRIFT_CHECK_QUEUE, type DriftCheckJobData } from "./queue.js";
-import { runDriftCheck } from "../services/driftDetection.js";
+import { getGithubApp } from "../config/github.js";
+import {
+  DRIFT_CHECK_QUEUE,
+  REPO_SCAN_QUEUE,
+  type DriftCheckJobData,
+  type RepoScanJobData,
+} from "./queue.js";
+import { runDriftCheck, analyzePreviewDrift } from "../services/driftDetection.js";
+import { scanRepoAtCommit, previewScanAtCommit } from "../services/scan.js";
+import { reportDriftOnPullRequest } from "../services/prBot.js";
+import { findRepoByIdInternal } from "../repositories/repos.js";
+import { assertEmbeddingDimension } from "../services/embeddings.js";
 
 /**
  * Standalone process — run with `npm run worker:dev`, in a separate
- * terminal from `npm run dev`. This is deliberately NOT part of the
- * Express API: GitHub webhooks time out after 10 seconds, so the API
- * (Phase 1) just writes the scan results and enqueues a job, then
- * returns immediately. This process is the thing that actually picks
- * that job up and does the (potentially slow, LLM-involving) drift
- * check, on its own schedule, in its own process.
+ * terminal from `npm run dev`. It consumes two queues:
+ *
+ *   repo-scan    Walks a commit's git tree, fetches every doc blob and
+ *                the OpenAPI spec, writes snapshots, computes embeddings.
+ *                Used to run inline in the webhook request, which could
+ *                not finish inside GitHub's ten-second delivery window
+ *                on any real repo.
+ *   drift-check  The structural + semantic analysis, including LLM calls.
+ *
+ * They are separate queues rather than one because they fail for
+ * different reasons and deserve different retry behaviour: a scan fails
+ * on GitHub rate limits, a drift check on an unreachable model. Keeping
+ * them apart also means a backed-up LLM never delays ingestion.
  */
 async function main() {
   await connectMongo();
@@ -22,31 +39,85 @@ async function main() {
   await pgPool.query("SELECT 1");
   console.log("[worker] connected to PostgreSQL");
 
-  const worker = new Worker<DriftCheckJobData>(
+  // Fails fast on a misconfigured embedding model rather than throwing
+  // from the first UPDATE mid-scan — which used to abort the scan before
+  // it enqueued anything, silently disabling drift detection entirely.
+  await assertEmbeddingDimension();
+
+  const connection = createRedisConnection();
+
+  const scanWorker = new Worker<RepoScanJobData>(
+    REPO_SCAN_QUEUE,
+    async (job) => {
+      const { repoId, githubInstallationId, commitSha, pullRequestNumber, deliveryId } = job.data;
+      const where = `${commitSha.slice(0, 7)}${pullRequestNumber ? ` (PR #${pullRequestNumber})` : ""}`;
+      console.log(`[worker] scan ${job.id} at ${where}${deliveryId ? ` from delivery ${deliveryId}` : ""}`);
+
+      const repo = await findRepoByIdInternal(repoId);
+      if (!repo) {
+        console.warn(`[worker] repo ${repoId} vanished before its scan ran — skipping`);
+        return;
+      }
+
+      const octokit = await getGithubApp().getInstallationOctokit(githubInstallationId);
+
+      if (pullRequestNumber) {
+        // Preview path: read the PR's head commit, analyse it, report on
+        // the PR, persist nothing. See previewScanAtCommit() for why.
+        const preview = await previewScanAtCommit(octokit, repo, commitSha);
+        const findings = await analyzePreviewDrift(preview);
+        const result = await reportDriftOnPullRequest(
+          octokit,
+          repo,
+          pullRequestNumber,
+          commitSha,
+          findings
+        );
+        console.log(
+          `[worker] reported ${result.findingCount} finding(s) on ${repo.owner}/${repo.name}#${pullRequestNumber} ` +
+            `(${result.breakingCount} breaking) → ${result.commentUrl}`
+        );
+        return;
+      }
+
+      await scanRepoAtCommit(octokit, repo, commitSha);
+    },
+    {
+      connection,
+      // Lower than the drift check's: each scan is a burst of GitHub API
+      // calls, and the secondary rate limit punishes concurrency harder
+      // than it punishes volume.
+      concurrency: 2,
+    }
+  );
+
+  const driftWorker = new Worker<DriftCheckJobData>(
     DRIFT_CHECK_QUEUE,
     async (job) => {
-      console.log(`[worker] processing job ${job.id}: ${JSON.stringify(job.data)}`);
+      console.log(`[worker] drift check ${job.id}: ${JSON.stringify(job.data)}`);
       await runDriftCheck(job.data);
     },
     {
       connection: createRedisConnection(),
-      concurrency: 4, // a handful of scans/LLM calls in flight at once, not unbounded
+      concurrency: 4, // a handful of LLM calls in flight at once, not unbounded
     }
   );
 
-  worker.on("completed", (job) => {
-    console.log(`[worker] job ${job.id} completed`);
-  });
+  for (const [label, worker] of [
+    ["scan", scanWorker],
+    ["drift", driftWorker],
+  ] as const) {
+    worker.on("completed", (job) => console.log(`[worker] ${label} job ${job.id} completed`));
+    worker.on("failed", (job, err) => console.error(`[worker] ${label} job ${job?.id} failed:`, err));
+  }
 
-  worker.on("failed", (job, err) => {
-    console.error(`[worker] job ${job?.id} failed:`, err);
-  });
-
-  console.log(`[worker] listening on queue "${DRIFT_CHECK_QUEUE}" (LLM_PROVIDER=${env.LLM_PROVIDER})`);
+  console.log(
+    `[worker] listening on "${REPO_SCAN_QUEUE}" and "${DRIFT_CHECK_QUEUE}" (LLM_PROVIDER=${env.LLM_PROVIDER})`
+  );
 
   const shutdown = async (signal: string) => {
     console.log(`[worker] received ${signal}, shutting down gracefully`);
-    await worker.close();
+    await Promise.allSettled([scanWorker.close(), driftWorker.close()]);
     await pgPool.end();
     process.exit(0);
   };
