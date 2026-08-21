@@ -6,3 +6,6 @@ dist/
 .DS_Store
 coverage/
 *.pem
+
+# local backup taken before the Phase 4.1 file sync
+_backup_before_sync/
