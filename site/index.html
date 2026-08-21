@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f3eddf" />
+    <meta name="description" content="An illustrated field guide to DriftGuard, the docs-to-agent sync engine." />
+    <meta property="og:title" content="DriftGuard — Documentation that stays true to code" />
+    <meta property="og:description" content="An illustrated field guide to DriftGuard, the docs-to-agent sync engine." />
+    <!-- Absolute, because link unfurlers do not resolve relative og:image
+         against the page URL - Slack and X both silently drop it. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://kshitijmishradev.github.io/DriftGuard/" />
+    <meta property="og:image" content="https://kshitijmishradev.github.io/DriftGuard/og-sketch.webp" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <title>DriftGuard — Documentation that stays true to code</title>
+    <link rel="preload" href="./scenes/source-valley.webp" as="image" fetchpriority="high" />
+    <link rel="stylesheet" href="./assets/site.css" />
+    <script src="./assets/site.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#docs-atlas">Skip the illustrated journey</a>
+
+    <header class="topbar" aria-label="Primary navigation">
+      <button class="brand" id="brand-button" aria-label="Return to Source Valley">
+        <span class="brand-mark">D</span><strong>DriftGuard</strong>
+      </button>
+      <div class="top-actions">
+        <span id="scene-counter">01 / 06</span>
+        <button class="atlas-link" id="atlas-button">Docs atlas ↗</button>
+      </div>
+    </header>
+
+    <nav class="journey-nav" id="journey-nav" aria-label="Journey progress"></nav>
+
+    <main>
+      <div class="zoom-journey" id="zoom-journey" aria-label="Continuous hand-drawn DriftGuard journey">
+        <div class="fixed-stage">
+          <div id="scene-layers"></div>
+          <div class="paper-grain" aria-hidden="true"></div>
+          <div class="stage-wash" aria-hidden="true"></div>
+          <div class="caption-wrap" id="caption-wrap"></div>
+          <p class="scroll-cue"><span>Scroll into the sketch</span><b>↓</b></p>
+        </div>
+      </div>
+
+      <div class="static-journey" id="static-journey"></div>
+
+      <section class="docs-atlas" id="docs-atlas" aria-labelledby="atlas-title">
+        <div class="atlas-art" aria-hidden="true"></div>
+        <div class="atlas-content">
+          <p class="atlas-kicker">VI · The complete field guide</p>
+          <h2 id="atlas-title">Docs Atlas</h2>
+          <p class="atlas-intro">Every trail remains searchable, linkable, and ready for close reading.</p>
+          <label class="search-field">
+            <span>Search field notes</span>
+            <input id="atlas-search" type="search" aria-label="Search documentation" placeholder="Try “MCP”, “auth”, or “webhook”" />
+          </label>
+          <div class="atlas-grid" id="atlas-grid"></div>
+          <p class="empty-results hidden" id="empty-results">No field notes match that search.</p>
+        </div>
+      </section>
+    </main>
+
+    <div class="reader-backdrop hidden" id="reader-backdrop" aria-hidden="true">
+      <button class="backdrop-close" id="backdrop-close" aria-label="Close chapter"></button>
+      <article class="reader" role="dialog" aria-modal="true" aria-labelledby="reader-title">
+        <button class="reader-close" id="reader-close" aria-label="Close chapter">×</button>
+        <p class="reader-kicker" id="reader-kicker"></p>
+        <h2 id="reader-title"></h2>
+        <p id="reader-detail"></p>
+        <div class="code-block hidden" id="code-block">
+          <div><span>field-notes.ts</span><button id="copy-code">Copy</button></div>
+          <pre id="reader-code"></pre>
+        </div>
+        <footer><span>DriftGuard field notes</span><button id="reader-return">Back to the sketch →</button></footer>
+      </article>
+    </div>
+
+    <noscript>
+      <section class="noscript-note">
+        <h1>DriftGuard</h1>
+        <p>This illustrated documentation journey requires JavaScript. Enable it to explore the six connected sketches and Docs Atlas.</p>
+      </section>
+    </noscript>
+  </body>
+</html>

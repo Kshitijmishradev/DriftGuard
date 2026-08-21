@@ -19,6 +19,10 @@ Three surfaces, one detection engine:
 TypeScript · Express · PostgreSQL + pgvector · MongoDB · Redis/BullMQ ·
 Anthropic or Ollama.
 
+**[An illustrated walkthrough of the pipeline →](https://kshitijmishradev.github.io/DriftGuard/)**
+— six drawn chapters from webhook to MCP, plus a searchable index of the
+written docs. Source in [`site/`](site/).
+
 ## Quickstart
 
 ```bash
@@ -126,6 +130,7 @@ compromising the shape of one of them.
 | [docs/github-app-setup.md](docs/github-app-setup.md) | Connecting GitHub, with a check at every step |
 | [docs/design-notes.md](docs/design-notes.md) | How each phase works and why it's shaped that way |
 | [docs/api/](docs/api/) | The REST API reference — and DriftGuard's own drift-detection fixture |
+| [site/](site/) | The illustrated field guide, published to GitHub Pages |
 
 That last one is worth a word. DriftGuard carries its own `openapi.yaml`
 and its own API reference under `docs/`, so it watches its own

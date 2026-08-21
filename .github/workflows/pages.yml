@@ -1,0 +1,54 @@
+# Publishes the illustrated field guide in site/ to GitHub Pages.
+#
+# This runs as a workflow rather than using Settings -> Pages -> "Deploy
+# from a branch" on purpose. Branch deploys can only serve the repo root
+# or /docs, and neither works here: the root is the application, and
+# docs/ holds the markdown DriftGuard scans for drift against its own
+# OpenAPI spec. Adding a website to that folder would put files into the
+# fixture that proves the detector doesn't cry wolf.
+#
+# One-time setup on GitHub: Settings -> Pages -> Source -> GitHub Actions.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    # Only republish when the site itself changes. A backend commit that
+    # touches nothing under site/ has nothing to deploy, and rebuilding
+    # would just churn the deployment history.
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Let a running deploy finish rather than cancelling it - a half-applied
+# Pages deployment is worse than a slightly stale one.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # No build step. The site is hand-written HTML, one CSS file and one
+      # ES module with no imports, so there is nothing to bundle and the
+      # thing that ships is the thing in the repo.
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -12,5 +12,6 @@ driftguard-*-changes.zip
 _backup_before_sync/
 driftguard-sync.zip
 commit-each-file.sh
+sync.sh
 case-study.md
 reports/
