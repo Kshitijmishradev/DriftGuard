@@ -15,6 +15,55 @@ interface OllamaEmbedResponse {
 }
 
 /**
+ * The width of doc_pages.embedding, fixed by migration 002. pgvector
+ * enforces it exactly, so any model whose output differs cannot be
+ * stored at all.
+ */
+export const EMBEDDING_DIMENSIONS = 768;
+
+/**
+ * Boot-time check that the configured embedding model produces vectors
+ * the schema can actually hold.
+ *
+ * OLLAMA_EMBED_MODEL is validated as a free-form string, so a plausible
+ * typo — `mxbai-embed-large` (1024 dims), `all-minilm` (384) — used to
+ * be discovered only mid-scan, as a throw from the first UPDATE, which
+ * aborted the scan before markScanned() and enqueueDriftCheck() and so
+ * silently switched off drift detection for the whole repo. Finding out
+ * at startup is strictly better than finding out per doc page.
+ *
+ * Deliberately tolerant of an absent Ollama: embeddings are optional
+ * (only the MCP search_docs tool needs them) and everything else must
+ * keep working without them. A *wrong* model is a misconfiguration and
+ * throws; an *unreachable* daemon is a warning.
+ */
+export async function assertEmbeddingDimension(): Promise<void> {
+  const probe = await embedText("dimension check");
+
+  if (!probe) {
+    console.warn(
+      `[embeddings] could not verify ${env.OLLAMA_EMBED_MODEL} against Ollama at ${env.OLLAMA_BASE_URL} — ` +
+        `semantic search will be unavailable until it is reachable (\`ollama serve\`, ` +
+        `\`ollama pull ${env.OLLAMA_EMBED_MODEL}\`). Drift detection is unaffected.`
+    );
+    return;
+  }
+
+  if (probe.length !== EMBEDDING_DIMENSIONS) {
+    throw new Error(
+      `OLLAMA_EMBED_MODEL="${env.OLLAMA_EMBED_MODEL}" produces ${probe.length}-dimensional vectors, but ` +
+        `doc_pages.embedding is vector(${EMBEDDING_DIMENSIONS}) (see migration 002). Every embedding write ` +
+        `would fail. Either set OLLAMA_EMBED_MODEL to a ${EMBEDDING_DIMENSIONS}-dim model such as ` +
+        `nomic-embed-text, or add a migration widening the column and re-embed every existing page.`
+    );
+  }
+
+  console.log(
+    `[embeddings] ${env.OLLAMA_EMBED_MODEL} verified at ${EMBEDDING_DIMENSIONS} dimensions`
+  );
+}
+
+/**
  * Embeds a single piece of text. Returns null (never throws) on any
  * failure — embeddings are a "nice to have" for semantic search, not
  * something that should take down a scan if Ollama isn't running.
