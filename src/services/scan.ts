@@ -7,8 +7,9 @@ import { storeDocSnapshot, storeOpenApiSnapshot } from "./snapshots.js";
 import type { RepoRow } from "../repositories/repos.js";
 import { setOpenApiSpecPath, markScanned } from "../repositories/repos.js";
 import { upsertEndpoint, markMissingEndpointsDeprecated } from "../repositories/endpoints.js";
-import { upsertDocPage, getDocPageByPath } from "../repositories/docPages.js";
+import { upsertDocPage, updateDocPageEmbedding, getDocPageByPath } from "../repositories/docPages.js";
 import { enqueueDriftCheck } from "../jobs/queue.js";
+import { embedText } from "./embeddings.js";
 
 /** Common locations to probe for an OpenAPI spec when a repo hasn't told us where it is. */
 const OPENAPI_SPEC_CANDIDATES = [
@@ -147,14 +148,25 @@ async function scanDocPages(octokit: InstanceType<typeof Octokit>, repo: RepoRow
           contentHash,
         });
 
-    const changed = await upsertDocPage({
+    const { id: docPageId, changed } = await upsertDocPage({
       repoId: repo.id,
       filePath: file.path,
       contentHash,
       mongoSnapshotId,
       commitSha,
     });
-    if (changed) changedCount++;
+    if (changed) {
+      changedCount++;
+      // Best-effort: the MCP search_docs tool degrades gracefully (that
+      // page just won't surface in similarity search) if this fails, so
+      // it must never take down the scan itself. Only re-embed when
+      // content actually changed — re-embedding unchanged pages on every
+      // scan would be pure wasted work.
+      const embedding = await embedText(content);
+      if (embedding) {
+        await updateDocPageEmbedding(docPageId, embedding);
+      }
+    }
   }
 
   console.log(
