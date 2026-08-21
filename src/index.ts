@@ -10,6 +10,8 @@ import { driftEventsRouter } from "./routes/driftEvents.js";
 import { apiKeysRouter } from "./routes/apiKeys.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { requireApiKey } from "./middleware/auth.js";
+import { requestContext } from "./middleware/requestContext.js";
+import { createRateLimiter } from "./middleware/rateLimit.js";
 
 /**
  * Builds the Express app without starting it listening or touching the
@@ -23,18 +25,31 @@ export function buildApp(): Express {
   // raw-body parsing — see routes/githubWebhook.ts.
   const app = express();
 
+  // First in the chain so even a request that dies in body parsing gets
+  // an id and an access-log line.
+  app.use(requestContext);
+
   app.use("/webhooks/github", githubWebhookRouter);
 
   app.use(express.json());
 
   app.use(healthRouter);
 
+  // One limiter instance shared by every API route, so a caller's budget
+  // is their budget across the whole surface rather than per-router.
+  // Mounted after requireApiKey because it meters per authenticated
+  // user, and an unauthenticated request has no meaningful identity to
+  // meter. The webhook route is deliberately excluded — that traffic is
+  // GitHub's, already signature-gated, and rate-limiting it would just
+  // drop deliveries.
+  const rateLimit = createRateLimiter();
+
   // /api/api-keys is intentionally behind requireApiKey even though
   // that's a bit circular ("you need a key to manage your keys") — see
   // scripts/create-api-key.ts for how the very first key gets minted.
-  app.use("/api/repos", requireApiKey, reposRouter);
-  app.use("/api/drift-events", requireApiKey, driftEventsRouter);
-  app.use("/api/api-keys", requireApiKey, apiKeysRouter);
+  app.use("/api/repos", requireApiKey, rateLimit, reposRouter);
+  app.use("/api/drift-events", requireApiKey, rateLimit, driftEventsRouter);
+  app.use("/api/api-keys", requireApiKey, rateLimit, apiKeysRouter);
 
   // Without this, an unmatched route falls through to Express's default
   // handler, which returns `Cannot GET /api/typo` as text/html — so a
