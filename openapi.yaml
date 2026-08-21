@@ -1,0 +1,464 @@
+openapi: 3.0.3
+
+info:
+  title: DriftGuard API
+  version: "0.1.0"
+  description: |
+    DriftGuard detects drift between an OpenAPI specification and the
+    documentation that is supposed to describe it, and serves current
+    docs to AI agents over MCP.
+
+    This spec covers the REST surface. The agent-facing MCP server is a
+    separate process on its own port and speaks JSON-RPC rather than
+    REST, so it is not described here.
+
+    Repos are never created through this API — they arrive via the
+    GitHub App webhook. Everything under `/api` is therefore read-mostly.
+
+servers:
+  - url: http://localhost:4000
+    description: Local development
+
+tags:
+  - name: Health
+  - name: Repositories
+  - name: Drift events
+  - name: API keys
+  - name: Webhooks
+
+security:
+  - apiKey: []
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Liveness and readiness probe
+      description: |
+        Checks both databases so a deploy platform can tell "the process
+        is up" apart from "the process can actually serve traffic".
+      security: []
+      responses:
+        "200":
+          description: Both databases reachable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "503":
+          description: At least one database is unreachable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /api/repos:
+    get:
+      tags: [Repositories]
+      summary: List the repositories you own
+      description: |
+        Scoped to the authenticated user at the SQL level, by joining
+        through the installation that recorded who installed the app.
+      responses:
+        "200":
+          description: Every repository owned by the caller
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [repos]
+                properties:
+                  repos:
+                    type: array
+                    items: { $ref: "#/components/schemas/Repo" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/repos/{id}:
+    get:
+      tags: [Repositories]
+      summary: Get one repository, with counts
+      parameters:
+        - $ref: "#/components/parameters/PathId"
+      responses:
+        "200":
+          description: The repository and a summary of what has been scanned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [repo, summary]
+                properties:
+                  repo: { $ref: "#/components/schemas/Repo" }
+                  summary:
+                    type: object
+                    required: [activeEndpoints, docPages, openDriftEvents]
+                    properties:
+                      activeEndpoints: { type: integer, example: 12 }
+                      docPages: { type: integer, example: 8 }
+                      openDriftEvents: { type: integer, example: 3 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/drift-events:
+    get:
+      tags: [Drift events]
+      summary: List drift events for one repository
+      description: |
+        `repoId` is required rather than defaulting to "all repos", so
+        the query is always index-backed on `(repo_id, status)`.
+
+        Paginated with a keyset cursor rather than an offset: events are
+        ordered newest-first and new ones arrive while a client is
+        paging, so an offset-based second page would re-show rows the
+        first page already returned.
+      parameters:
+        - name: repoId
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/DriftEventStatus" }
+        - name: limit
+          in: query
+          required: false
+          description: Page size. Defaults to 50; values above 200 are clamped to 200.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: |
+            Opaque cursor from a previous response's `nextCursor`. An
+            unparseable cursor yields the first page rather than an error.
+          schema: { type: string }
+      responses:
+        "200":
+          description: One page of drift events, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [driftEvents, nextCursor]
+                properties:
+                  driftEvents:
+                    type: array
+                    items: { $ref: "#/components/schemas/DriftEvent" }
+                  nextCursor:
+                    type: string
+                    nullable: true
+                    description: Pass back as `cursor`. Null means this was the last page.
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/drift-events/{id}:
+    patch:
+      tags: [Drift events]
+      summary: Change a drift event's status
+      description: |
+        The ownership check and the write happen in one statement, so
+        there is no window in which the row could be deleted between
+        confirming it exists and updating it.
+      parameters:
+        - $ref: "#/components/parameters/PathId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [acknowledged, resolved, ignored]
+      responses:
+        "200":
+          description: The updated drift event
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [driftEvent]
+                properties:
+                  driftEvent: { $ref: "#/components/schemas/DriftEvent" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/api-keys:
+    get:
+      tags: [API keys]
+      summary: List your API keys
+      description: The stored hash is never returned — it is a secret, not an identifier.
+      responses:
+        "200":
+          description: Every key belonging to the caller, revoked ones included
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apiKeys]
+                properties:
+                  apiKeys:
+                    type: array
+                    items: { $ref: "#/components/schemas/ApiKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+    post:
+      tags: [API keys]
+      summary: Create an API key
+      description: |
+        The plaintext key is returned exactly once, in this response, and
+        is not recoverable afterwards — only a keyed hash is stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  example: "ci pipeline"
+      responses:
+        "201":
+          description: The created key, including its plaintext value
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, prefix, createdAt, key]
+                properties:
+                  id: { type: string, format: uuid }
+                  name: { type: string }
+                  prefix: { type: string, example: "dg_live_" }
+                  createdAt: { type: string, format: date-time }
+                  key:
+                    type: string
+                    description: Shown once and never again.
+                    example: "dg_live_ostRKUcTGkUBo0HnFPCXb6vaTw9eQkyZ"
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/api-keys/{id}:
+    delete:
+      tags: [API keys]
+      summary: Revoke an API key
+      description: |
+        Refuses to revoke the key being used to make the request. A user
+        with a single key could otherwise revoke themselves into a state
+        where every call — including creating a replacement — returns
+        401. Rotation is "create the new one, then revoke the old one".
+      parameters:
+        - $ref: "#/components/parameters/PathId"
+      responses:
+        "204":
+          description: Revoked. Subsequent requests with that key return 401.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            No such key, or it belongs to someone else — deliberately
+            indistinguishable. Also returned for an already-revoked key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: This is the key authenticating the request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /webhooks/github:
+    post:
+      tags: [Webhooks]
+      summary: Receive a GitHub App webhook
+      description: |
+        Verifies the HMAC signature, resolves the repository and its
+        owner, enqueues a scan, and returns. No content fetching happens
+        in the request — GitHub closes the delivery window after ten
+        seconds and a real repository's document tree takes longer.
+      security: []
+      parameters:
+        - name: X-GitHub-Delivery
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-GitHub-Event
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "202":
+          description: Signature verified and the event accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received: { type: boolean }
+        "400":
+          description: |
+            Missing headers, or the signature did not match. This means
+            only that — handler failures return 500, so the two are not
+            confusable in GitHub's delivery log.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: |
+            Signature was valid and processing threw. GitHub retries 5xx,
+            which is what a transient failure wants.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: |
+        `Authorization: Bearer dg_live_...`. The scheme name is matched
+        case-insensitively, per RFC 7235.
+
+  parameters:
+    PathId:
+      name: id
+      in: path
+      required: true
+      description: A malformed UUID returns 404 rather than reaching the database.
+      schema: { type: string, format: uuid }
+
+  responses:
+    Unauthorized:
+      description: Missing, malformed, unknown or revoked API key
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: |
+        No such resource, or it belongs to another user — deliberately
+        indistinguishable, so this cannot be used to probe what
+        DriftGuard tracks for other people.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    InvalidRequest:
+      description: Query or body failed validation
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Per-key rate limit exceeded
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds until a token is available.
+        X-RateLimit-Limit:
+          schema: { type: integer }
+        X-RateLimit-Remaining:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Stable machine-readable code.
+          example: repo_not_found
+        message:
+          type: string
+          description: Human-readable detail, present on some errors.
+        details:
+          description: Validation issues, when the error came from schema validation.
+
+    Health:
+      type: object
+      required: [status, postgres, mongo, timestamp]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        postgres: { type: boolean }
+        mongo: { type: boolean }
+        timestamp: { type: string, format: date-time }
+
+    Repo:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        installation_id: { type: string, format: uuid }
+        github_repo_id: { type: string }
+        owner: { type: string, example: acme }
+        name: { type: string, example: widgets-api }
+        default_branch: { type: string, example: main }
+        openapi_spec_path:
+          type: string
+          nullable: true
+          description: Discovered on first scan by probing known locations.
+        docs_glob: { type: string, example: "docs/**/*.{md,mdx}" }
+        is_active: { type: boolean }
+        last_scanned_sha:
+          type: string
+          nullable: true
+          description: Always a commit on the default branch — pull request scans never move it.
+
+    DriftEventStatus:
+      type: string
+      enum: [open, acknowledged, resolved, ignored]
+
+    DriftEvent:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        repo_id: { type: string, format: uuid }
+        endpoint_id: { type: string, format: uuid, nullable: true }
+        doc_page_id: { type: string, format: uuid, nullable: true }
+        severity:
+          type: string
+          enum: [none, minor, breaking]
+        summary:
+          type: string
+          example: "Undocumented endpoint: POST /v1/widgets has no matching documentation page."
+        suggested_fix:
+          type: string
+          nullable: true
+          description: Proposed replacement wording, when the model produced one.
+        status: { $ref: "#/components/schemas/DriftEventStatus" }
+        commit_sha: { type: string }
+        created_at: { type: string, format: date-time }
+        resolved_at: { type: string, format: date-time, nullable: true }
+
+    ApiKey:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        prefix:
+          type: string
+          description: First characters only, for telling keys apart in a list.
+        lastUsedAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time, nullable: true }
