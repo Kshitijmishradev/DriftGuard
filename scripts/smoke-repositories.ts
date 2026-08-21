@@ -10,7 +10,13 @@ import { pgPool } from "../src/db/postgres.js";
 import { upsertInstallation } from "../src/repositories/installations.js";
 import { upsertRepo } from "../src/repositories/repos.js";
 import { upsertEndpoint, markMissingEndpointsDeprecated, listEndpointsForRepo } from "../src/repositories/endpoints.js";
-import { upsertDocPage, listDocPagesForRepo, markDocPageVerified } from "../src/repositories/docPages.js";
+import {
+  upsertDocPage,
+  listDocPagesForRepo,
+  markDocPageVerified,
+  updateDocPageEmbedding,
+  searchDocPagesByEmbedding,
+} from "../src/repositories/docPages.js";
 import { createDriftEvent, hasOpenDriftEvent, listDriftEventsForRepo } from "../src/repositories/driftEvents.js";
 import { DRIFT_SUMMARY_PREFIXES } from "../src/services/docMatching.js";
 
@@ -86,7 +92,7 @@ async function main() {
     mongoSnapshotId: "fake-mongo-id-3",
     commitSha: "sha-1",
   });
-  assert(firstWrite === true, "first write of a doc page should report changed=true");
+  assert(firstWrite.changed === true, "first write of a doc page should report changed=true");
 
   const sameContentWrite = await upsertDocPage({
     repoId: repo.id,
@@ -95,7 +101,7 @@ async function main() {
     mongoSnapshotId: "fake-mongo-id-3",
     commitSha: "sha-2",
   });
-  assert(sameContentWrite === false, "re-writing identical content should report changed=false");
+  assert(sameContentWrite.changed === false, "re-writing identical content should report changed=false");
 
   const changedContentWrite = await upsertDocPage({
     repoId: repo.id,
@@ -104,7 +110,7 @@ async function main() {
     mongoSnapshotId: "fake-mongo-id-4",
     commitSha: "sha-3",
   });
-  assert(changedContentWrite === true, "writing new content should report changed=true");
+  assert(changedContentWrite.changed === true, "writing new content should report changed=true");
 
   const docPages = await listDocPagesForRepo(repo.id);
   assert(docPages.length === 1, `expected 1 doc page row (upserted, not duplicated), got ${docPages.length}`);
@@ -140,6 +146,36 @@ async function main() {
   const [verifiedDocPage] = await listDocPagesForRepo(repo.id);
   assert(verifiedDocPage.last_verified_at != null, "markDocPageVerified should stamp last_verified_at");
   console.log(`[smoke] doc page verification stamp: ✓`);
+
+  // --- pgvector: store fabricated 768-dim embeddings, verify nearest-neighbor ranking ---
+  // Doesn't need Ollama running — the point here is proving the SQL/toSql
+  // round-trip and the `<=>` ordering, not the embedding model itself.
+  const EMBED_DIM = 768;
+  const closeToQuery = Array.from({ length: EMBED_DIM }, (_, i) => (i === 0 ? 1 : 0));
+  const farFromQuery = Array.from({ length: EMBED_DIM }, (_, i) => (i === EMBED_DIM - 1 ? 1 : 0));
+
+  await updateDocPageEmbedding(docPage.id, closeToQuery);
+
+  const secondPageWrite = await upsertDocPage({
+    repoId: repo.id,
+    filePath: "docs/billing.mdx",
+    contentHash: "content-hash-billing-1",
+    mongoSnapshotId: "fake-mongo-id-5",
+    commitSha: "sha-3",
+  });
+  await updateDocPageEmbedding(secondPageWrite.id, farFromQuery);
+
+  const searchResults = await searchDocPagesByEmbedding(repo.id, closeToQuery, 5);
+  assert(searchResults.length === 2, `expected 2 embedded doc pages, got ${searchResults.length}`);
+  assert(
+    searchResults[0].file_path === "docs/users.mdx",
+    `expected closest match to be docs/users.mdx, got ${searchResults[0].file_path}`
+  );
+  assert(
+    searchResults[0].distance < searchResults[1].distance,
+    "closer vector should rank first (smaller cosine distance)"
+  );
+  console.log(`[smoke] pgvector similarity search: ✓ (top match distance=${searchResults[0].distance.toFixed(4)})`);
 
   console.log("\n[smoke] ALL CHECKS PASSED");
   await pgPool.end();
