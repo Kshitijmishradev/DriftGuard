@@ -1,7 +1,7 @@
 import type { Octokit } from "@octokit/core";
 import yaml from "js-yaml";
 import { sha256 } from "../lib/hash.js";
-import { parseOpenApiSpec } from "./openapiParser.js";
+import { parseOpenApiSpec, type ParsedEndpoint } from "./openapiParser.js";
 import { getFileContent, getBlobContent, listTreeFiles, parseDocsGlob } from "./githubContent.js";
 import { storeDocSnapshot, storeOpenApiSnapshot } from "./snapshots.js";
 import type { RepoRow } from "../repositories/repos.js";
@@ -35,8 +35,7 @@ const OPENAPI_SPEC_CANDIDATES = [
 export async function scanRepoAtCommit(
   octokit: InstanceType<typeof Octokit>,
   repo: RepoRow,
-  commitSha: string,
-  opts: { pullRequestNumber?: number } = {}
+  commitSha: string
 ): Promise<void> {
   const specPath = await resolveOpenApiSpecPath(octokit, repo, commitSha);
 
@@ -49,11 +48,76 @@ export async function scanRepoAtCommit(
   await scanDocPages(octokit, repo, commitSha);
 
   await markScanned(repo.id, commitSha);
-  await enqueueDriftCheck({
-    repoId: repo.id,
-    commitSha,
-    pullRequestNumber: opts.pullRequestNumber,
-  });
+  await enqueueDriftCheck({ repoId: repo.id, commitSha });
+}
+
+/** Everything a PR's head commit says, held in memory and written nowhere. */
+export interface PreviewScan {
+  specPath: string | null;
+  spec: unknown | null;
+  endpoints: ParsedEndpoint[];
+  docPages: Array<{ filePath: string; content: string }>;
+}
+
+/**
+ * Reads a commit WITHOUT persisting any of it.
+ *
+ * PR scans used to call scanRepoAtCommit() with the pull request's head
+ * SHA, which was quietly destructive: there is exactly one `doc_pages`
+ * row per file path and one `api_endpoints` row per method+path, none of
+ * them branch-aware. So an open PR that edited a doc page replaced the
+ * default branch's copy — `get_current_docs` began serving unmerged text
+ * as the repo's current documentation — while
+ * markMissingEndpointsDeprecated() flagged every endpoint absent from
+ * the PR branch, dropping them out of all later drift checks, and
+ * markScanned() left `last_scanned_sha` pointing at a commit that isn't
+ * on the default branch. Closing the PR reverted none of it.
+ *
+ * A preview therefore reads and returns; the caller decides what to do
+ * with the findings. Nothing here touches Postgres or Mongo.
+ */
+export async function previewScanAtCommit(
+  octokit: InstanceType<typeof Octokit>,
+  repo: RepoRow,
+  commitSha: string
+): Promise<PreviewScan> {
+  const specPath = repo.openapi_spec_path ?? (await probeForSpecPath(octokit, repo, commitSha));
+
+  let spec: unknown = null;
+  let endpoints: ParsedEndpoint[] = [];
+
+  if (specPath) {
+    const file = await getFileContent(octokit, repo.owner, repo.name, specPath, commitSha);
+    if (file) {
+      try {
+        spec = yaml.load(file.content);
+        endpoints = parseOpenApiSpec(file.content);
+      } catch (err) {
+        console.warn(`[scan:preview] ${repo.owner}/${repo.name}: unparseable spec at ${specPath}:`, err);
+      }
+    }
+  }
+
+  const { prefix, extensions } = parseDocsGlob(repo.docs_glob);
+  const tree = await listTreeFiles(octokit, repo.owner, repo.name, commitSha);
+  const docFiles = tree.filter(
+    (entry) => entry.path.startsWith(prefix) && extensions.some((ext) => entry.path.endsWith(ext))
+  );
+
+  const docPages = [];
+  for (const file of docFiles) {
+    docPages.push({
+      filePath: file.path,
+      content: await getBlobContent(octokit, repo.owner, repo.name, file.sha),
+    });
+  }
+
+  console.log(
+    `[scan:preview] ${repo.owner}/${repo.name}@${commitSha.slice(0, 7)}: ` +
+      `${endpoints.length} endpoint(s), ${docPages.length} doc page(s), nothing persisted`
+  );
+
+  return { specPath, spec, endpoints, docPages };
 }
 
 async function resolveOpenApiSpecPath(
@@ -63,12 +127,24 @@ async function resolveOpenApiSpecPath(
 ): Promise<string | null> {
   if (repo.openapi_spec_path) return repo.openapi_spec_path;
 
+  const found = await probeForSpecPath(octokit, repo, commitSha);
+  if (found) await setOpenApiSpecPath(repo.id, found);
+  return found;
+}
+
+/**
+ * The same search, minus the write. Preview scans must not record a spec
+ * path discovered on a PR branch as the repo's canonical one — the PR
+ * may never merge.
+ */
+async function probeForSpecPath(
+  octokit: InstanceType<typeof Octokit>,
+  repo: RepoRow,
+  commitSha: string
+): Promise<string | null> {
   for (const candidate of OPENAPI_SPEC_CANDIDATES) {
     const file = await getFileContent(octokit, repo.owner, repo.name, candidate, commitSha);
-    if (file) {
-      await setOpenApiSpecPath(repo.id, candidate);
-      return candidate;
-    }
+    if (file) return candidate;
   }
   return null;
 }
@@ -164,7 +240,25 @@ async function scanDocPages(octokit: InstanceType<typeof Octokit>, repo: RepoRow
       // scan would be pure wasted work.
       const embedding = await embedText(content);
       if (embedding) {
-        await updateDocPageEmbedding(docPageId, embedding);
+        try {
+          await updateDocPageEmbedding(docPageId, embedding);
+        } catch (err) {
+          // The comment above promised this can't take down the scan,
+          // but only embedText() was actually swallowing failures — the
+          // write itself was bare. pgvector enforces the column's exact
+          // dimension, and OLLAMA_EMBED_MODEL is free-form text, so
+          // pointing it at any non-768-dim model (mxbai-embed-large is
+          // 1024, all-minilm is 384) threw here, escaped scanDocPages(),
+          // and skipped both markScanned() and enqueueDriftCheck() —
+          // meaning a mismatched embedding model silently disabled drift
+          // detection entirely. assertEmbeddingDimension() at boot
+          // should catch that first; this is the belt to its braces.
+          console.warn(
+            `[scan] ${repo.owner}/${repo.name}: could not store embedding for ${file.path} ` +
+              `(search_docs won't surface this page; drift detection is unaffected):`,
+            err
+          );
+        }
       }
     }
   }
