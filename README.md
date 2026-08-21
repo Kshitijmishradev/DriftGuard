@@ -71,11 +71,43 @@ Requires Docker (for Postgres/Mongo/Redis) and Node 20+.
 
 ```bash
 cp .env.example .env          # fill in GitHub App + Anthropic keys once you have them
-docker compose up -d          # postgres (with pgvector), mongo, redis
 npm install
-npm run migrate               # applies src/db/migrations/*.sql
-npm run dev                   # starts the API on :4000
+npm run dev:all               # everything, in one terminal
 ```
+
+`dev:all` validates `.env`, brings up Postgres/Mongo/Redis and waits for
+them to report healthy, applies migrations, checks whether your model
+backend is reachable, then runs the API, the worker and the MCP server
+together. Ctrl-C stops all three.
+
+The Node services deliberately stay out of `docker compose`: `tsx`'s
+watch mode gives an edit-to-reload loop that rebuilding an image cannot,
+and Ollama runs on the host, which a container would have to reach
+through `host.docker.internal`. Their logs are prefixed — `[boot]`,
+`[mcp]`, `[worker]`, `[scan]`, `[analyze]`, `[drift]` — so one terminal
+stays readable.
+
+To run a piece on its own:
+
+```bash
+docker compose up -d --wait   # postgres (with pgvector), mongo, redis
+npm run migrate               # applies src/db/migrations/*.sql
+npm run dev                   # API on :4000
+npm run worker:dev            # repo-scan + drift-check queues
+npm run mcp:dev               # MCP server on :4100
+```
+
+To receive real webhooks you also need a public URL:
+
+```bash
+ngrok http 4000
+```
+
+Free ngrok accounts get one **static domain** — claim it at
+[dashboard.ngrok.com/domains](https://dashboard.ngrok.com/domains) and run
+`ngrok http 4000 --url your-name.ngrok-free.app`. Worth doing early:
+without it the URL changes on every restart and the GitHub App's webhook
+URL has to be edited each time.
 
 Check it's alive:
 
@@ -721,6 +753,7 @@ author.
 
 | Command | What it does |
 |---|---|
+| `npm run dev:all` | Datastores, migrations and all three services in one terminal |
 | `npm run dev` | Start the API with hot reload |
 | `npm run worker:dev` | Start the BullMQ worker — repo scans and drift checks (Phase 2+) |
 | `npm run mcp:dev` | Start the MCP server (Phase 3+) |

@@ -1,5 +1,5 @@
-version: "3.9"
-
+# Datastores only. The API, worker and MCP server run on the host under
+# tsx's watch mode — see scripts/dev.sh for why.
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -13,6 +13,15 @@ services:
       - "5432:5432"
     volumes:
       - driftguard-pg-data:/var/lib/postgresql/data
+    # Healthchecks on all three so `docker compose up -d --wait` blocks
+    # until they actually accept connections. A cold Postgres takes
+    # several seconds past "container started" to be ready, and without
+    # this the migration that follows races it.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U driftguard -d driftguard"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
   mongo:
     image: mongo:7
@@ -22,6 +31,11 @@ services:
       - "27017:27017"
     volumes:
       - driftguard-mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
   redis:
     image: redis:7-alpine
@@ -29,6 +43,11 @@ services:
     restart: unless-stopped
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
 volumes:
   driftguard-pg-data:
