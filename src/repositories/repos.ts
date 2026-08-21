@@ -13,6 +13,30 @@ export interface RepoRow {
   last_scanned_sha: string | null;
 }
 
+/**
+ * Find-or-create a repo row, reconciling BOTH unique constraints the
+ * table declares — `github_repo_id UNIQUE` and `UNIQUE (owner, name)`.
+ *
+ * A single `ON CONFLICT (github_repo_id)` can only ever arbitrate one of
+ * them, so the old version raised
+ * `duplicate key value violates unique constraint "repos_owner_name_key"`
+ * the moment an owner/name pair was reused by a different repo id —
+ * which happens whenever someone deletes and recreates a repo, or frees
+ * a name and gives it to another one. Because `deactivateRepo` only
+ * flips `is_active` and never deletes, the stale row sits there forever
+ * waiting to collide.
+ *
+ * Three cases, in order, inside one transaction:
+ *
+ *  1. **Known by GitHub id.** The ordinary path, and the one that
+ *     handles renames — GitHub keeps the id and changes the name.
+ *  2. **Name taken by a different id.** GitHub cannot have two repos
+ *     sharing a full name, so the resident row describes a repo that no
+ *     longer exists under it. Adopt the row rather than colliding with
+ *     it: keeping its primary key preserves the endpoints, doc pages and
+ *     drift events that cascade from it.
+ *  3. **Genuinely new.** Insert.
+ */
 export async function upsertRepo(params: {
   installationId: string;
   githubRepoId: number;
@@ -20,20 +44,58 @@ export async function upsertRepo(params: {
   name: string;
   defaultBranch: string;
 }): Promise<RepoRow> {
-  const { rows } = await pgPool.query<RepoRow>(
-    `INSERT INTO repos (installation_id, github_repo_id, owner, name, default_branch)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (github_repo_id)
-     DO UPDATE SET
-       owner = EXCLUDED.owner,
-       name = EXCLUDED.name,
-       default_branch = EXCLUDED.default_branch,
-       is_active = true,
-       updated_at = now()
-     RETURNING *`,
-    [params.installationId, params.githubRepoId, params.owner, params.name, params.defaultBranch]
-  );
-  return rows[0];
+  const args = [
+    params.installationId,
+    params.githubRepoId,
+    params.owner,
+    params.name,
+    params.defaultBranch,
+  ];
+
+  const client = await pgPool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const byId = await client.query<RepoRow>(
+      `UPDATE repos SET
+         installation_id = $1, owner = $3, name = $4, default_branch = $5,
+         is_active = true, updated_at = now()
+       WHERE github_repo_id = $2
+       RETURNING *`,
+      args
+    );
+    if (byId.rows[0]) {
+      await client.query("COMMIT");
+      return byId.rows[0];
+    }
+
+    const byName = await client.query<RepoRow>(
+      `UPDATE repos SET
+         installation_id = $1, github_repo_id = $2, default_branch = $5,
+         is_active = true, updated_at = now()
+       WHERE owner = $3 AND name = $4
+       RETURNING *`,
+      args
+    );
+    if (byName.rows[0]) {
+      await client.query("COMMIT");
+      return byName.rows[0];
+    }
+
+    const inserted = await client.query<RepoRow>(
+      `INSERT INTO repos (installation_id, github_repo_id, owner, name, default_branch)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
+      args
+    );
+    await client.query("COMMIT");
+    return inserted.rows[0];
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function deactivateRepo(githubRepoId: number): Promise<void> {
