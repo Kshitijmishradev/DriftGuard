@@ -22,7 +22,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "test": "vitest run",
     "link-installation": "tsx scripts/link-installation.ts",
-    "seed:demo": "tsx scripts/seed-demo.ts"
+    "seed:demo": "tsx scripts/seed-demo.ts",
+    "case-study": "tsx scripts/case-study.ts"
   },
   "engines": {
     "node": ">=20"

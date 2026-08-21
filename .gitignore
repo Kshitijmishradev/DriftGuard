@@ -6,6 +6,11 @@ dist/
 .DS_Store
 coverage/
 *.pem
+driftguard-*-changes.zip
 
-# local backup taken before the Phase 4.1 file sync
+# Local sync payloads and backups — working files, never part of the repo
 _backup_before_sync/
+driftguard-sync.zip
+commit-each-file.sh
+case-study.md
+reports/

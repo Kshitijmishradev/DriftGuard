@@ -205,6 +205,33 @@ export interface PreviewFinding {
   suggestedFix?: string | null;
 }
 
+export interface PreviewAnalysis {
+  findings: PreviewFinding[];
+  endpointsAnalyzed: number;
+  semanticChecksRun: number;
+  /**
+   * Endpoint/page pairs that were eligible for a semantic check but hit
+   * the ceiling. Surfaced rather than swallowed: a report that quietly
+   * stopped looking reads exactly like a report that found nothing.
+   */
+  semanticChecksSkipped: number;
+}
+
+export interface PreviewOptions {
+  /**
+   * Ceiling on LLM calls for one analysis. Structural detection is free
+   * and always runs on everything; only the semantic layer is capped.
+   *
+   * There has to be a ceiling. A 300-endpoint spec with docs on every
+   * one would otherwise fire 300 sequential model calls from a single
+   * webhook — minutes of wall-clock on a local Ollama, and a bill on a
+   * hosted provider — with no upper bound the author ever chose.
+   */
+  maxSemanticChecks?: number;
+}
+
+const DEFAULT_MAX_SEMANTIC_CHECKS = 50;
+
 /**
  * Runs the same two-layer analysis as runDriftCheck(), but over a
  * commit read straight from GitHub rather than rows in Postgres, and
@@ -215,9 +242,20 @@ export interface PreviewFinding {
  * the PR's head commit, get reported on the pull request, and vanish.
  * The repo's canonical state keeps describing the default branch, which
  * is the only thing `get_current_docs` should ever serve.
+ *
+ * It is also what the Phase 6 case study runs, unchanged, against public
+ * repos — the numbers in that report come from this function and not
+ * from a separate implementation written to flatter it.
  */
-export async function analyzePreviewDrift(preview: PreviewScan): Promise<PreviewFinding[]> {
+export async function analyzePreviewDrift(
+  preview: PreviewScan,
+  opts: PreviewOptions = {}
+): Promise<PreviewAnalysis> {
+  const maxSemanticChecks = opts.maxSemanticChecks ?? DEFAULT_MAX_SEMANTIC_CHECKS;
+
   const findings: PreviewFinding[] = [];
+  let semanticChecksRun = 0;
+  let semanticChecksSkipped = 0;
 
   for (const endpoint of preview.endpoints) {
     const referencingDocs = findReferencingDocPages(endpoint, preview.docPages);
@@ -234,12 +272,15 @@ export async function analyzePreviewDrift(preview: PreviewScan): Promise<Preview
     }
 
     // Unlike the canonical path there is no last_verified_at to consult
-    // — a PR is a fresh question every time — so every documented
-    // endpoint gets checked. That is bounded by the size of the diff in
-    // practice, but it is why previews stay cheap only while repos stay
-    // small; a future refinement is to check just the endpoints and
-    // pages the PR actually touched.
+    // — a preview is a fresh question every time — so every documented
+    // endpoint is eligible, up to the ceiling.
     for (const doc of referencingDocs) {
+      if (semanticChecksRun >= maxSemanticChecks) {
+        semanticChecksSkipped++;
+        continue;
+      }
+      semanticChecksRun++;
+
       const result = await checkSemanticDrift({
         endpointMethod: endpoint.method,
         endpointPath: endpoint.path,
@@ -261,7 +302,12 @@ export async function analyzePreviewDrift(preview: PreviewScan): Promise<Preview
     }
   }
 
-  return findings;
+  return {
+    findings,
+    endpointsAnalyzed: preview.endpoints.length,
+    semanticChecksRun,
+    semanticChecksSkipped,
+  };
 }
 
 async function attachContent(docPages: DocPageRow[]): Promise<Array<DocPageRow & { content: string }>> {

@@ -65,17 +65,19 @@ async function main() {
         // Preview path: read the PR's head commit, analyse it, report on
         // the PR, persist nothing. See previewScanAtCommit() for why.
         const preview = await previewScanAtCommit(octokit, repo, commitSha);
-        const findings = await analyzePreviewDrift(preview);
+        const analysis = await analyzePreviewDrift(preview);
         const result = await reportDriftOnPullRequest(
           octokit,
           repo,
           pullRequestNumber,
           commitSha,
-          findings
+          analysis
         );
         console.log(
           `[worker] reported ${result.findingCount} finding(s) on ${repo.owner}/${repo.name}#${pullRequestNumber} ` +
-            `(${result.breakingCount} breaking) → ${result.commentUrl}`
+            `(${result.breakingCount} breaking, ${analysis.semanticChecksRun} semantic check(s)` +
+            `${analysis.semanticChecksSkipped > 0 ? `, ${analysis.semanticChecksSkipped} skipped at the ceiling` : ""}) ` +
+            `→ ${result.commentUrl}`
         );
         return;
       }

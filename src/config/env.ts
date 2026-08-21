@@ -23,6 +23,13 @@ const envSchema = z.object({
   GITHUB_APP_CLIENT_ID: z.string().optional(),
   GITHUB_APP_CLIENT_SECRET: z.string().optional(),
 
+  // Plain personal access token, used ONLY by scripts/case-study.ts to
+  // read public repos. Nothing in the running product touches it — the
+  // app authenticates as a GitHub App installation. Optional because the
+  // API serves unauthenticated requests too, just at 60/hour, which one
+  // repo's file tree can exhaust on its own.
+  GITHUB_TOKEN: z.string().optional(),
+
   // Which LLM backend powers the semantic drift check (services/llm.ts).
   // "anthropic" costs real (tiny) amounts per call — good for spot checks.
   // "ollama" runs fully local and free — good for bulk/rigorous testing
